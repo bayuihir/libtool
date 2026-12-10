@@ -32,7 +32,11 @@ namespace Tool
     void Tracer();
     void Hooker();
     void GameObjects();
+    void Strings();
     void Dumper();
+    void AddNotification(const std::string &title, const std::string &message, bool success = true,
+                         float duration = 3.0f);
+    void DrawNotifications();
     bool ToggleHooker(MethodInfo *method, int state = -1);
     void CalculateSomething();
     ClassesTab &GetFirstTab(); // TODO: maybe just return classesTabs

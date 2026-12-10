@@ -52,6 +52,7 @@ struct ClassesTab
     static std::unordered_map<Il2CppClass *, std::set<Il2CppObject *>> savedSet;
     std::unordered_map<MethodInfo *, std::unordered_map<std::string, ParamValue>> paramMap{};
     std::unordered_map<MethodInfo *, CircularBuffer<std::pair<std::string, Il2CppObject *>>> callResults{};
+    std::unordered_map<MethodInfo *, int> hexViewCount{};
 
     MethodList &buildMethodMap(Il2CppClass *klass);
 
@@ -77,6 +78,17 @@ struct ClassesTab
 
     void HookerView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
                     Il2CppObject *thiz = nullptr);
+
+    void CodeView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
+                  Il2CppObject *thiz = nullptr);
+    void HexView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
+                 Il2CppObject *thiz = nullptr);
+    void AssemblyView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
+                      Il2CppObject *thiz = nullptr);
+    void ShowCodePopup(MethodInfo *method);
+    void ShowGGPatchPopup(MethodInfo *method);
+    std::string GenerateCppCode(MethodInfo *method);
+    std::string GenerateGGPatchCode(MethodInfo *method);
 
     const MethodParamList &getCachedParams(MethodInfo *method);
 

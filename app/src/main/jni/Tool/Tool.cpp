@@ -4,9 +4,15 @@
 #include "Tool/Keyboard.h"
 #include "Tool/Util.h"
 #include "imgui/imgui.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <fstream>
 #include <future>
+#include <mutex>
 #include <set>
 #include <span>
+#include <thread>
 
 // __attribute__((visibility("default"))) float placeholder()
 // {
@@ -40,6 +46,72 @@ namespace Tool
     std::vector<Il2CppClass *> tracer;
 
     std::vector<ClassesTab> classesTabs;
+
+    struct Notification
+    {
+        std::string title;
+        std::string message;
+        float remaining;
+        bool success;
+    };
+
+    std::mutex notificationMutex;
+    std::vector<Notification> notifications;
+
+    void AddNotification(const std::string &title, const std::string &message, bool success, float duration)
+    {
+        std::lock_guard<std::mutex> lock(notificationMutex);
+        if (notifications.size() >= 6)
+            notifications.erase(notifications.begin());
+        notifications.push_back({title, message, std::max(0.5f, duration), success});
+    }
+
+    void DrawNotifications()
+    {
+        std::lock_guard<std::mutex> lock(notificationMutex);
+        if (notifications.empty())
+            return;
+
+        ImGuiIO &io = ImGui::GetIO();
+        const float scale = std::max(0.75f, ImGui::GetFontSize() / 20.0f);
+        float y = 16.0f * scale;
+        for (size_t i = 0; i < notifications.size();)
+        {
+            auto &notification = notifications[i];
+            notification.remaining -= io.DeltaTime;
+            if (notification.remaining <= 0.0f)
+            {
+                notifications.erase(notifications.begin() + i);
+                continue;
+            }
+
+            const float width = std::min(io.DisplaySize.x * 0.82f, 380.0f * scale);
+            ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - width - 16.0f * scale, y), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(width, 0.0f));
+            ImGui::SetNextWindowBgAlpha(0.96f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * scale, 9.0f * scale));
+            ImGui::PushStyleColor(ImGuiCol_Border, notification.success ? ImVec4(0.2f, 0.72f, 0.62f, 0.9f)
+                                                                         : ImVec4(0.85f, 0.32f, 0.28f, 0.9f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+            const std::string id = "##notification_" + std::to_string(i);
+            if (ImGui::Begin(id.c_str(), nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoFocusOnAppearing |
+                                 ImGuiWindowFlags_AlwaysAutoResize))
+            {
+                ImGui::TextColored(notification.success ? ImVec4(0.35f, 0.88f, 0.72f, 1.0f)
+                                                       : ImVec4(1.0f, 0.48f, 0.4f, 1.0f),
+                                   "%s", notification.title.c_str());
+                ImGui::TextWrapped("%s", notification.message.c_str());
+            }
+            ImGui::End();
+            ImGui::PopStyleVar(3);
+            ImGui::PopStyleColor();
+            y += ImGui::GetTextLineHeightWithSpacing() * 3.0f + 22.0f * scale;
+            ++i;
+        }
+    }
 
     void ConfigLoad()
     {
@@ -232,45 +304,400 @@ namespace Tool
         }
     }
 
-    void Dumper()
+    void Strings()
     {
-        static std::string currentDump = "";
-        if (!currentDump.empty())
-        {
-            ImGui::Text("Dumping %s", currentDump.c_str());
-        }
+        static char filter[256] = "";
+        static std::vector<std::string> strings;
+        static bool externalChanged = false;
 
-        static bool dumping = false;
-        if (ImGui::Button("DUMP"))
+        auto searchStrings = [](const char *query)
         {
-            if (dumping)
+            auto stringClass = Il2cpp::FindClass("System.String");
+            strings.clear();
+            if (!stringClass)
             {
-                currentDump = "are in progress or finished!";
+                AddNotification("Strings", "System.String is not available in this runtime.", false);
+                return;
             }
-            dumping = true;
-        }
-        if (dumping)
-        {
 
-            static char outFile[256];
-            sprintf(outFile, "%s/%s_%s.cs", Il2cpp::getDataPath().c_str(), Il2cpp::getPackageName().c_str(),
-                    Il2cpp::getGameVersion().c_str());
-            static bool dumped = false;
-            static std::future<void> dump =
-                std::async(std::launch::async,
-                           [] { il2cpp_dump(outFile, [](const char *name, int i, int size) { currentDump = name; }); });
-            if (!dumped && dump.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            const auto objects = Il2cpp::GC::FindObjects(stringClass);
+            for (auto *object : objects)
             {
-                currentDump = "Done";
-                dumped = true;
-            }
-            if (dumped)
-            {
-                if (ImGui::Button("Copy path"))
+                if (!object)
+                    continue;
+                const std::string value = static_cast<Il2CppString *>(object)->to_string();
+                if (query[0] == '\0' || value.find(query) != std::string::npos)
                 {
-                    Keyboard::Open(outFile, nullptr);
+                    strings.push_back(value);
+                    if (strings.size() >= 500)
+                        break;
                 }
             }
+        };
+
+        struct SyncData
+        {
+            char *filter;
+            bool *externalChanged;
+        };
+        static SyncData syncData{filter, &externalChanged};
+
+        if (ImGui::InputText("Search Text", filter, sizeof(filter), ImGuiInputTextFlags_CallbackAlways,
+                             [](ImGuiInputTextCallbackData *data)
+                             {
+                                 auto *sync = static_cast<SyncData *>(data->UserData);
+                                 if (*sync->externalChanged)
+                                 {
+                                     data->DeleteChars(0, data->BufTextLen);
+                                     data->InsertChars(0, sync->filter);
+                                     *sync->externalChanged = false;
+                                 }
+                                 return 0;
+                             },
+                             &syncData))
+        {
+            searchStrings(filter);
+        }
+        if (ImGui::IsItemClicked() && !Keyboard::IsOpen())
+        {
+            Keyboard::Open(filter, [&](const std::string &text)
+                           {
+                               snprintf(filter, sizeof(filter), "%s", text.c_str());
+                               externalChanged = true;
+                               searchStrings(filter);
+                           });
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh"))
+            searchStrings(filter);
+
+        ImGui::Separator();
+        ImGui::Text("Found: %zu", strings.size());
+        ImGui::BeginChild("##StringList", ImVec2(0, 0), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t i = 0; i < strings.size(); ++i)
+        {
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::Text("[%zu]: %s", i, strings[i].c_str());
+            if (ImGui::IsItemClicked())
+            {
+                ImGui::SetClipboardText(strings[i].c_str());
+                AddNotification("Copied", "String copied to clipboard.", true, 2.0f);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+    }
+
+    void Dumper()
+    {
+        struct DumpState
+        {
+            std::mutex mutex;
+            bool running = false;
+            bool completed = false;
+            bool succeeded = false;
+            float progress = 0.0f;
+            std::string status = "Ready";
+            std::string currentAssembly;
+            std::string outputPath;
+        };
+        static DumpState state;
+
+        std::string outputPath;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            outputPath = state.outputPath;
+        }
+        ImGui::Text("Output: game app files folder");
+        ImGui::TextWrapped("%s", (Il2cpp::getDataPath() + "/" + Il2cpp::getPackageName() + "_" +
+                                   Il2cpp::getGameVersion() + ".cs")
+                                      .c_str());
+
+        bool running = false;
+        bool completed = false;
+        bool succeeded = false;
+        float progress = 0.0f;
+        std::string status;
+        std::string currentAssembly;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            running = state.running;
+            completed = state.completed;
+            succeeded = state.succeeded;
+            progress = state.progress;
+            status = state.status;
+            currentAssembly = state.currentAssembly;
+        }
+
+        if (!running && ImGui::Button("Dump IL2CPP", ImVec2(-1, 0)))
+        {
+            const std::string path = Il2cpp::getDataPath() + "/" + Il2cpp::getPackageName() + "_" +
+                                     Il2cpp::getGameVersion() + ".cs";
+            {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                state.running = true;
+                state.completed = false;
+                state.succeeded = false;
+                state.progress = 0.0f;
+                state.status = "Starting";
+                state.currentAssembly.clear();
+                state.outputPath = path;
+            }
+
+            auto *statePtr = &state;
+            std::thread([path, statePtr]()
+                        {
+                            Il2cpp::EnsureAttached();
+                            const size_t totalImages = std::max<size_t>(1, Il2cpp::GetImages().size());
+                            il2cpp_dump(path.c_str(), [statePtr, totalImages](const char *name, int index, int total)
+                                        {
+                                            std::lock_guard<std::mutex> lock(statePtr->mutex);
+                                            const size_t count = total > 0 ? static_cast<size_t>(total) : totalImages;
+                                            statePtr->progress = std::clamp(static_cast<float>(index + 1) /
+                                                                             static_cast<float>(std::max<size_t>(1, count)),
+                                                                         0.0f, 0.99f);
+                                            statePtr->currentAssembly = name ? name : "";
+                                            statePtr->status = "Processing assembly " + std::to_string(index + 1) + "/" +
+                                                           std::to_string(count);
+                                        });
+
+                            std::ifstream result(path, std::ios::binary | std::ios::ate);
+                            const bool success = result.is_open() && result.tellg() > 0;
+                            {
+                                std::lock_guard<std::mutex> lock(statePtr->mutex);
+                                statePtr->running = false;
+                                statePtr->completed = true;
+                                statePtr->succeeded = success;
+                                statePtr->progress = success ? 1.0f : statePtr->progress;
+                                statePtr->status = success ? "Dump complete" : "Dump failed; check the output path";
+                            }
+                            AddNotification(success ? "Dump complete" : "Dump failed",
+                                            success ? path : "Could not write the dump to the game files folder.",
+                                            success, 4.0f);
+                        })
+                .detach();
+            running = true;
+            completed = false;
+        }
+
+        if (running || completed)
+        {
+            ImGui::ProgressBar(progress, ImVec2(-1.0f, 0.0f));
+            ImGui::Text("Status: %s", status.c_str());
+            if (!currentAssembly.empty())
+                ImGui::TextWrapped("Assembly: %s", currentAssembly.c_str());
+        }
+        if (completed && succeeded && !outputPath.empty())
+        {
+            if (ImGui::Button("Copy output path", ImVec2(-1, 0)))
+            {
+                ImGui::SetClipboardText(outputPath.c_str());
+                AddNotification("Copied", "Dump path copied to clipboard.", true, 2.0f);
+            }
+        }
+
+        struct RuntimeCaptureState
+        {
+            std::mutex mutex;
+            bool starting = false;
+            bool capturing = false;
+            bool stopping = false;
+            bool captureAll = false;
+            int imageIndex = 0;
+            int maxMethods = 5000;
+            std::vector<MethodInfo *> methods;
+        };
+        static RuntimeCaptureState capture;
+
+        ImGui::Separator();
+        ImGui::SeparatorText("Runtime API Dumper");
+        bool captureBusy = false;
+        {
+            std::lock_guard<std::mutex> lock(capture.mutex);
+            captureBusy = capture.starting || capture.capturing || capture.stopping;
+        }
+        ImGui::BeginDisabled(captureBusy);
+        if (ImGui::BeginCombo("Image##RuntimeCapture",
+                              g_Images.empty() ? "None" : g_Images[std::min<int>(capture.imageIndex,
+                                  static_cast<int>(g_Images.size()) - 1)]->getName()))
+        {
+            for (int i = 0; i < static_cast<int>(g_Images.size()); ++i)
+            {
+                const bool selected = capture.imageIndex == i;
+                if (ImGui::Selectable(g_Images[i]->getName(), selected))
+                    capture.imageIndex = i;
+                if (selected)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("All images", &capture.captureAll);
+        ImGui::SliderInt("Max methods", &capture.maxMethods, 1, 10000);
+        ImGui::EndDisabled();
+
+        bool isStarting = false;
+        bool isCapturing = false;
+        bool isStopping = false;
+        std::vector<MethodInfo *> capturedMethods;
+        {
+            std::lock_guard<std::mutex> lock(capture.mutex);
+            isStarting = capture.starting;
+            isCapturing = capture.capturing;
+            isStopping = capture.stopping;
+            capturedMethods = capture.methods;
+        }
+
+        if (!isCapturing)
+        {
+            ImGui::BeginDisabled(isStarting || isStopping || g_Images.empty());
+            if (ImGui::Button(isStarting ? "Starting capture..." : "Start capture",
+                              ImVec2(ImGui::GetContentRegionAvail().x / 2.0f, 0)))
+            {
+                const bool captureAll = capture.captureAll;
+                const int imageIndex = std::clamp(capture.imageIndex, 0, std::max(0, static_cast<int>(g_Images.size()) - 1));
+                const int maxMethods = std::max(1, capture.maxMethods);
+                {
+                    std::lock_guard<std::mutex> lock(capture.mutex);
+                    capture.starting = true;
+                    capture.methods.clear();
+                }
+
+                auto *captureState = &capture;
+                std::thread([captureState, captureAll, imageIndex, maxMethods]()
+                            {
+                                Il2cpp::EnsureAttached();
+                                std::vector<MethodInfo *> hookedMethods;
+                                int count = 0;
+                                auto hookClasses = [&](const std::vector<Il2CppClass *> &classes)
+                                {
+                                    for (auto *klass : classes)
+                                    {
+                                        if (!klass || Il2cpp::GetClassIsEnum(klass))
+                                            continue;
+                                        for (auto *method : klass->getMethods())
+                                        {
+                                            if (method && method->methodPointer && count < maxMethods &&
+                                                ToggleHooker(method, 1))
+                                            {
+                                                hookedMethods.push_back(method);
+                                                ++count;
+                                            }
+                                            if (count >= maxMethods)
+                                                return;
+                                        }
+                                    }
+                                };
+
+                                if (captureAll)
+                                {
+                                    for (auto *image : g_Images)
+                                    {
+                                        if (image)
+                                            hookClasses(image->getClasses());
+                                        if (count >= maxMethods)
+                                            break;
+                                    }
+                                }
+                                else if (imageIndex >= 0 && imageIndex < static_cast<int>(g_Images.size()))
+                                {
+                                    hookClasses(g_Images[imageIndex]->getClasses());
+                                }
+
+                                {
+                                    std::lock_guard<std::mutex> lock(captureState->mutex);
+                                    captureState->methods = std::move(hookedMethods);
+                                    captureState->capturing = count > 0;
+                                    captureState->starting = false;
+                                }
+                                AddNotification(count ? "Capture started" : "Capture unavailable",
+                                                count ? "Watching " + std::to_string(count) + " methods."
+                                                      : "No methods could be hooked in the selected image.",
+                                                count > 0);
+                            })
+                    .detach();
+                isStarting = true;
+            }
+            ImGui::EndDisabled();
+        }
+        else
+        {
+            int calledCount = 0;
+            {
+                std::lock_guard<std::mutex> lock(hookerMtx);
+                for (auto *method : capturedMethods)
+                {
+                    const auto it = hookerMap.find(method->methodPointer);
+                    if (it != hookerMap.end() && it->second.hitCount > 0)
+                        ++calledCount;
+                }
+            }
+            ImGui::Text("Methods watched: %zu", capturedMethods.size());
+            ImGui::Text("Methods called: %d", calledCount);
+            ImGui::BeginDisabled(isStopping);
+            if (ImGui::Button(isStopping ? "Saving capture..." : "Stop and save",
+                              ImVec2(ImGui::GetContentRegionAvail().x / 2.0f, 0)))
+            {
+                std::vector<MethodInfo *> methodsToSave;
+                {
+                    std::lock_guard<std::mutex> lock(capture.mutex);
+                    methodsToSave.swap(capture.methods);
+                    capture.capturing = false;
+                    capture.stopping = true;
+                }
+                const std::string path = Il2cpp::getDataPath() + "/runtime_dump.c";
+                auto *captureState = &capture;
+                std::thread([captureState, path, methodsToSave = std::move(methodsToSave)]()
+                            {
+                                std::ofstream file(path, std::ios::out | std::ios::trunc);
+                                std::vector<std::pair<MethodInfo *, int>> calledMethods;
+                                if (file.is_open())
+                                {
+                                    std::lock_guard<std::mutex> lock(hookerMtx);
+                                    for (auto *method : methodsToSave)
+                                    {
+                                        const auto it = hookerMap.find(method->methodPointer);
+                                        if (it != hookerMap.end() && it->second.hitCount > 0)
+                                            calledMethods.emplace_back(method, it->second.hitCount);
+                                    }
+                                }
+                                if (file.is_open())
+                                {
+                                    for (const auto &[method, hits] : calledMethods)
+                                    {
+                                        file << "// 0x" << std::hex << method->getAbsAddress() << std::dec << "\n";
+                                        file << method->getClass()->getFullName() << "::" << method->getName()
+                                             << " // called " << hits << " times\n\n";
+                                    }
+                                    file.close();
+                                }
+                                for (auto *method : methodsToSave)
+                                    ToggleHooker(method, 0);
+
+                                const bool success = file.good() || (file.is_open() == false && !calledMethods.empty());
+                                {
+                                    std::lock_guard<std::mutex> lock(captureState->mutex);
+                                    captureState->stopping = false;
+                                }
+                                AddNotification(success ? "Capture saved" : "Capture failed",
+                                                success ? path : "Could not save runtime_dump.c in the game files folder.",
+                                                success, 4.0f);
+                            })
+                    .detach();
+                isStopping = true;
+            }
+            ImGui::EndDisabled();
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("Clear traces", ImVec2(-1, 0)))
+        {
+            std::lock_guard<std::mutex> lock(hookerMtx);
+            for (auto &[address, data] : hookerMap)
+                data.hitCount = 0;
+            HookerData::visited.clear();
+            AddNotification("Cleared", "Method hit counts and traces cleared.", true, 2.0f);
         }
     }
 

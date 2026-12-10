@@ -162,10 +162,19 @@ if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 
 
-if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
-  # Windows platform detected, perform a copy operation
-  file(COPY "${CMAKE_BINARY_DIR}/compile_commands.json" DESTINATION "${CMAKE_SOURCE_DIR}")
+if(EXISTS "${CMAKE_BINARY_DIR}/compile_commands.json")
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+    # Windows platform detected, perform a copy operation
+    file(COPY "${CMAKE_BINARY_DIR}/compile_commands.json" DESTINATION "${CMAKE_SOURCE_DIR}")
+  elseif(NOT EXISTS "${CMAKE_SOURCE_DIR}/compile_commands.json")
+    # For non-Windows platforms, create a symbolic link
+    file(CREATE_LINK "${CMAKE_BINARY_DIR}/compile_commands.json" "${CMAKE_SOURCE_DIR}/compile_commands.json" SYMBOLIC)
+  endif()
 else()
-  # For non-Windows platforms, create a symbolic link
-  file(CREATE_LINK "${CMAKE_BINARY_DIR}/compile_commands.json" "${CMAKE_SOURCE_DIR}/compile_commands.json" SYMBOLIC)
+  # The compilation database is generated after CMake finishes configuring.
+  add_custom_target(copy_compile_commands ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_BINARY_DIR}/compile_commands.json"
+      "${CMAKE_SOURCE_DIR}/compile_commands.json"
+    VERBATIM)
 endif()

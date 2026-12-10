@@ -2,6 +2,8 @@
 #include <pthread.h> // for pthread_create
 #include <thread>
 #include <unistd.h>              // for sleep
+#include <algorithm>
+#include <cstdio>
 #include "Il2cpp/Il2cpp.h"       // for EnsureAttached, Init
 #include "Il2cpp/il2cpp-class.h" // for Il2CppImage, Il2CppObject
 #include "Includes/Logger.h"     // for LOGD, LOGI
@@ -47,6 +49,7 @@ bool collapsed = false;
 bool fullScreen = false;
 bool resetWindow = false;
 int selectedScale = 3;
+int selectedTheme = 0;
 
 bool doChangeScale = false;
 
@@ -54,10 +57,39 @@ constexpr std::array<const char *, 7> possibleScale = {
     "Smallest", "Smaller", "Small", "Default", "Large", "Larger", "Largest",
 };
 constexpr std::array<float, 7> scaleFactors = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
+constexpr std::array<const char *, 4> themeNames = {"Teal", "Dark", "Light", "Classic"};
 
 ImGuiStyle initialStyle;
 
-const char *title = OBFUSCATE("IL2CPP Tool v0.9 By mIsmanXP @ Platinmods.com | Discord : @cat.ll");
+void ApplyTheme(int theme)
+{
+    ImGuiStyle &style = ImGui::GetStyle();
+    if (theme == 1)
+        ImGui::StyleColorsDark(&style);
+    else if (theme == 2)
+        ImGui::StyleColorsLight(&style);
+    else if (theme == 3)
+        ImGui::StyleColorsClassic(&style);
+
+    if (theme != 0)
+    {
+        const ImVec4 accent(0.07f, 0.62f, 0.57f, 1.0f);
+        const ImVec4 accentHover(0.09f, 0.73f, 0.66f, 1.0f);
+        const ImVec4 accentActive(0.05f, 0.48f, 0.45f, 1.0f);
+        style.Colors[ImGuiCol_CheckMark] = accent;
+        style.Colors[ImGuiCol_SliderGrab] = accent;
+        style.Colors[ImGuiCol_SliderGrabActive] = accentHover;
+        style.Colors[ImGuiCol_ButtonHovered] = accentHover;
+        style.Colors[ImGuiCol_ButtonActive] = accentActive;
+        style.Colors[ImGuiCol_HeaderHovered] = accentHover;
+        style.Colors[ImGuiCol_HeaderActive] = accentActive;
+        style.Colors[ImGuiCol_TabHovered] = accentHover;
+        style.Colors[ImGuiCol_SeparatorHovered] = accentHover;
+        style.Colors[ImGuiCol_SeparatorActive] = accent;
+    }
+}
+
+const char *title = "BAYOOMODS BY CODEX";
 void draw_thread()
 {
     static ImVec2 lastSize = ImVec2(0, 0);
@@ -90,10 +122,10 @@ void draw_thread()
         if (v.name.empty())
             continue;
         char label[256]{0};
-        sprintf(label, "%s", v.name.c_str());
+        snprintf(label, sizeof(label), "%s", v.name.c_str());
         if (v.hitCount > 0)
         {
-            sprintf(label, "%s (%dx)", label, v.hitCount);
+            snprintf(label, sizeof(label), "%s (%dx)", v.name.c_str(), v.hitCount);
         }
         auto labelSize = ImGui::CalcTextSize(label);
         ImVec2 labellPos{20, 150 + (labelSize.y * i)};
@@ -124,7 +156,23 @@ void draw_thread()
         drawList->AddText(labellPos, color, label);
         i++;
     }
+    const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+    if (!fullScreen)
+    {
+        const ImVec2 minimumWindowSize(std::min(360.0f, displaySize.x * 0.42f),
+                                       std::min(240.0f, displaySize.y * 0.42f));
+        const ImVec2 maximumWindowSize(displaySize.x * 0.96f, displaySize.y * 0.96f);
+        ImGui::SetNextWindowSizeConstraints(minimumWindowSize, maximumWindowSize);
+    }
     collapsed = !ImGui::Begin(title, nullptr, (fullScreen ? ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove : 0));
+    if (!fullScreen)
+    {
+        ImVec2 windowPos = ImGui::GetWindowPos();
+        const ImVec2 windowSize = ImGui::GetWindowSize();
+        windowPos.x = std::max(0.0f, std::min(windowPos.x, displaySize.x - windowSize.x));
+        windowPos.y = std::max(0.0f, std::min(windowPos.y, displaySize.y - windowSize.y));
+        ImGui::SetWindowPos(windowPos, ImGuiCond_Always);
+    }
     if (fullScreen)
     {
         ImGui::PopStyleVar();
@@ -238,8 +286,33 @@ void draw_thread()
             Tool::Dumper();
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("Strings"))
+        {
+            Tool::Strings();
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("Settings"))
         {
+            ImGui::TextColored(ImVec4(0.25f, 0.83f, 0.75f, 1.0f), "BAYOOMODS BY CODEX");
+            auto themePreview = themeNames[std::clamp(selectedTheme, 0, static_cast<int>(themeNames.size()) - 1)];
+            if (ImGui::BeginCombo("Theme", themePreview))
+            {
+                for (int i = 0; i < static_cast<int>(themeNames.size()); ++i)
+                {
+                    const bool selected = selectedTheme == i;
+                    if (ImGui::Selectable(themeNames[i], selected))
+                    {
+                        selectedTheme = i;
+                        ApplyTheme(selectedTheme);
+                        for (int color = 0; color < ImGuiCol_COUNT; ++color)
+                            initialStyle.Colors[color] = ImGui::GetStyle().Colors[color];
+                        ConfigSet("selectedTheme", selectedTheme);
+                    }
+                    if (selected)
+                        ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
             ImGui::Separator();
             ImGui::Text("Display");
             // ImGui::SliderFloat("Scale##Global", &font->Scale, .1f, 2.0f, "%.2f");
@@ -284,47 +357,21 @@ void draw_thread()
 #endif
             ImGui::Separator();
 
-            // FIXME: DRY
-            if (ImGui::Button("Updates and stuff : https://t.me/En_Xperience", ImVec2(-1, 0)))
+            auto openBrandUrl = [](const char *url)
             {
-                auto Application = Il2cpp::FindClass("UnityEngine.Application");
-                auto OpenURL = Application->getMethod("OpenURL", 1);
-                if (OpenURL)
-                {
-                    OpenURL->invoke_static<void>(Il2cpp::NewString(OBFUSCATE("https://t.me/En_Xperience")));
-                }
+                auto application = Il2cpp::FindClass("UnityEngine.Application");
+                auto openUrl = application ? application->getMethod("OpenURL", 1) : nullptr;
+                if (openUrl)
+                    openUrl->invoke_static<void>(Il2cpp::NewString(url));
                 else
-                {
-                    Keyboard::Open(OBFUSCATE("https://t.me/En_Xperience"), nullptr);
-                }
-            }
-            if (ImGui::Button("Youtube : https://www.youtube.com/@mIsmanXP", ImVec2(-1, 0)))
-            {
-                auto Application = Il2cpp::FindClass("UnityEngine.Application");
-                auto OpenURL = Application->getMethod("OpenURL", 1);
-                if (OpenURL)
-                {
-                    OpenURL->invoke_static<void>(Il2cpp::NewString(OBFUSCATE("https://www.youtube.com/@mIsmanXP")));
-                }
-                else
-                {
-                    Keyboard::Open(OBFUSCATE("https://www.youtube.com/@mIsmanXP"), nullptr);
-                }
-            }
-            if (ImGui::Button("Platinmods thread", ImVec2(-1, 0)))
-            {
-                auto Application = Il2cpp::FindClass("UnityEngine.Application");
-                auto OpenURL = Application->getMethod("OpenURL", 1);
-                if (OpenURL)
-                {
-                    OpenURL->invoke_static<void>(
-                        Il2cpp::NewString(OBFUSCATE("https://platinmods.com/threads/imgui-il2cpp-tool.211155/")));
-                }
-                else
-                {
-                    Keyboard::Open(OBFUSCATE("https://platinmods.com/threads/imgui-il2cpp-tool.211155/"), nullptr);
-                }
-            }
+                    Keyboard::Open(url, nullptr);
+            };
+            if (ImGui::Button("Telegram: t.me/shioriori", ImVec2(-1, 0)))
+                openBrandUrl("https://t.me/shioriori");
+            if (ImGui::Button("YouTube: @BayooMods", ImVec2(-1, 0)))
+                openBrandUrl("https://www.youtube.com/@BayooMods");
+            if (ImGui::Button("BAYOOMODS Group", ImVec2(-1, 0)))
+                openBrandUrl("https://t.me/+69SZPgwFMKAyNTM1");
             ImGui::Separator();
             ImGui::EndTabItem();
         }
@@ -358,6 +405,7 @@ void draw_thread()
     }
 #endif
     ImGui::End();
+    Tool::DrawNotifications();
 }
 
 static nlohmann::ordered_json gConf;
@@ -430,6 +478,14 @@ void on_init()
 
     initialStyle = ImGui::GetStyle();
     ConfigInit();
+    selectedTheme = ConfigGet<int>("selectedTheme", 0);
+    if (selectedTheme < 0 || selectedTheme >= static_cast<int>(themeNames.size()))
+    {
+        selectedTheme = 0;
+        ConfigSet("selectedTheme", selectedTheme);
+    }
+    ApplyTheme(selectedTheme);
+    initialStyle = ImGui::GetStyle();
     selectedScale = ConfigGet<int>("selectedScale", selectedScale);
     if (selectedScale < 0 || selectedScale >= scaleFactors.size())
     {
@@ -523,6 +579,8 @@ __attribute__((constructor)) void lib_main()
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, [[maybe_unused]] void *reserved)
 {
+    extern JavaVM *g_vm;
+    g_vm = vm;
     JNIEnv *env;
     vm->GetEnv((void **)&env, JNI_VERSION_1_6);
     if (env->FindClass("imgui/il2cpp/tool/NativeMethods") == nullptr)

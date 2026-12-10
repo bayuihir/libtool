@@ -4,10 +4,32 @@
 #include "Tool/Patcher.h"
 #include "Tool/Tool.h"
 #include "Tool/Util.h"
+#include "Includes/Utils.h"
 #include "imgui/imgui.h"
+#include <frida-gum.h>
+#include <inttypes.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <sstream>
+
+extern "C"
+{
+    cs_err _frida_cs_open(cs_arch arch, cs_mode mode, csh *handle);
+    size_t _frida_cs_disasm(csh handle, const uint8_t *code, size_t code_size, uint64_t address,
+                            size_t count, cs_insn **insn);
+    void _frida_cs_free(cs_insn *insn, size_t count);
+    cs_err _frida_cs_close(csh *handle);
+}
+
+#define cs_open _frida_cs_open
+#define cs_disasm _frida_cs_disasm
+#define cs_free _frida_cs_free
+#define cs_close _frida_cs_close
 #include "sstream"
 
 extern std::vector<Il2CppImage *> g_Images;
@@ -74,13 +96,13 @@ ClassesTab::MethodList &ClassesTab::buildMethodMap(Il2CppClass *klass)
     {
         methodList.clear();
         auto methods = klass->getMethods();
-        LOGD("Rebuilding %s | %lu methods", klass->getName(), methods.size());
+        LOGD("Rebuilding %s | %zu methods", klass->getName(), methods.size());
         for (auto method : methods)
         {
             auto paramsInfo = method->getParamsInfo();
             methodList.push_back({method, paramsInfo});
         }
-        LOGD("Rebuilt %lu methods", methodList.size());
+        LOGD("Rebuilt %zu methods", methodList.size());
         lastClass = klass;
     }
     return methodList;
@@ -1327,6 +1349,21 @@ bool ClassesTab::MethodViewer(Il2CppClass *klass, MethodInfo *method, const Meth
                 HookerView(klass, method, paramsInfo, thiz);
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem("C++ Code"))
+            {
+                CodeView(klass, method, paramsInfo, thiz);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Hex Viewer"))
+            {
+                HexView(klass, method, paramsInfo, thiz);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Assembly View"))
+            {
+                AssemblyView(klass, method, paramsInfo, thiz);
+                ImGui::EndTabItem();
+            }
             ImGui::EndTabBar();
         }
         ImGui::TreePop();
@@ -1335,6 +1372,565 @@ bool ClassesTab::MethodViewer(Il2CppClass *klass, MethodInfo *method, const Meth
     ImGui::PopStyleColor(pushedColor);
     return state;
 }
+
+void ClassesTab::CodeView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
+                          Il2CppObject *thiz)
+{
+    if (ImGui::Button("C++ Hook Code"))
+    {
+        ImGui::OpenPopup("CodeGeneratorPopup");
+    }
+
+    ShowCodePopup(method);
+}
+
+void ClassesTab::HexView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
+                         Il2CppObject *thiz)
+{
+    if (method->methodPointer == nullptr)
+    {
+        ImGui::TextColored(ImVec4(1, 0, 0, 1), "Method pointer is null");
+        return;
+    }
+
+    int &count = hexViewCount[method];
+    if (count <= 0)
+        count = 16;
+    ImGui::SliderInt("Bytes to show", &count, 1, 100);
+
+    auto &o = oMap[method];
+    bool isPatched = !o.bytes.empty();
+
+    std::string hexStr;
+    char buf[8];
+
+    uint8_t *ptr = (uint8_t *)method->methodPointer;
+
+    ImGui::BeginChild("##HexViewerArea", ImVec2(0, 150 * ImGui::GetFont()->Scale), true);
+    for (int i = 0; i < count; i++)
+    {
+        uint8_t currentByte = ptr[i];
+        sprintf(buf, "%02X", currentByte);
+
+        bool highlighted = false;
+        if (isPatched && i < (int)o.bytes.size())
+        {
+            if (currentByte != o.bytes[i])
+            {
+                highlighted = true;
+            }
+        }
+
+        if (highlighted)
+            ImGui::TextColored(ImVec4(0, 1, 0, 1), "%s", buf);
+        else
+            ImGui::Text("%s", buf);
+
+        hexStr += buf;
+        if (i < count - 1)
+            hexStr += " ";
+
+        if ((i + 1) % 8 != 0 && i < count - 1)
+            ImGui::SameLine();
+    }
+    ImGui::EndChild();
+
+    if (ImGui::Button("Copy Hex"))
+    {
+        ImGui::SetClipboardText(hexStr.c_str());
+        Tool::AddNotification("Success", "Hex copied to clipboard!", true, 2.0f);
+    }
+}
+
+void ClassesTab::AssemblyView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
+                              Il2CppObject *thiz)
+{
+    if (method->methodPointer == nullptr)
+    {
+        ImGui::TextColored(ImVec4(1, 0, 0, 1), "Method pointer is null");
+        return;
+    }
+
+    uintptr_t relOffset = method->getAbsAddress();
+    char offsetStr[64];
+    sprintf(offsetStr, "0x%llX", (unsigned long long)relOffset);
+    ImGui::Text("Offset: %s", offsetStr);
+    ImGui::SameLine();
+    if (ImGui::Button("Copy Offset"))
+    {
+        ImGui::SetClipboardText(offsetStr);
+        Tool::AddNotification("Success", "Offset copied to clipboard!", true, 2.0f);
+    }
+
+    auto &o = oMap[method];
+    std::vector<uint8_t> activePatchBytes;
+    if (!o.bytes.empty() && method->methodPointer)
+    {
+        const auto *liveBytes = static_cast<const uint8_t *>(method->methodPointer);
+        activePatchBytes.assign(liveBytes, liveBytes + o.bytes.size());
+    }
+    if (!activePatchBytes.empty())
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("GG Patch"))
+        {
+            ImGui::OpenPopup("GGPatchPopup");
+        }
+        ShowGGPatchPopup(method);
+    }
+
+    auto &callerParams = paramMap[method];
+    bool hasCallerValues = false;
+    for (const auto& p : callerParams) if (!p.second.value.empty()) { hasCallerValues = true; break; }
+
+    if (hasCallerValues)
+    {
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(1, 1, 0, 1), "Active Caller Context:");
+
+        if (callerParams.count("this") && !callerParams.at("this").value.empty())
+        {
+            ImGui::BulletText("this: %s", callerParams.at("this").value.c_str());
+        }
+
+        for (int k = 0; k < paramsInfo.size(); k++)
+        {
+            char paramKey[64]{0};
+            sprintf(paramKey, "%p%s%d", method, paramsInfo[k].first, k);
+            if (callerParams.count(paramKey) && !callerParams.at(paramKey).value.empty())
+            {
+                ImGui::BulletText("%s: %s", paramsInfo[k].first, callerParams.at(paramKey).value.c_str());
+            }
+        }
+
+    }
+
+    csh handle;
+    cs_err err;
+    bool isThumb = false;
+    uint8_t *codePtr = (uint8_t *)method->methodPointer;
+
+#if defined(__aarch64__)
+    err = cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &handle);
+#else
+    isThumb = (uintptr_t)codePtr & 1;
+    codePtr = (uint8_t *)((uintptr_t)codePtr & ~1);
+    err = cs_open(CS_ARCH_ARM, isThumb ? CS_MODE_THUMB : CS_MODE_ARM, &handle);
+#endif
+
+    if (err != CS_ERR_OK)
+    {
+        ImGui::Text("Failed to initialize Capstone!");
+        return;
+    }
+
+    cs_insn *insn;
+    // Disassemble up to 100 instructions or until we find a return
+    size_t disasm_count = cs_disasm(handle, codePtr, 4 * 100, (uintptr_t)codePtr, 100, &insn);
+
+    if (disasm_count > 0)
+    {
+        auto &o = oMap[method];
+        bool isPatched = !o.bytes.empty();
+
+        std::string asmStr;
+        ImGui::BeginChild("##AssemblyViewerArea", ImVec2(ImGui::GetContentRegionAvail().x, 350 * ImGui::GetFont()->Scale), true, ImGuiWindowFlags_HorizontalScrollbar);
+        for (size_t i = 0; i < disasm_count; i++)
+        {
+            char line[512];
+
+            // Calculate relative offset (+0x0, +0x4, etc.)
+            uintptr_t rel_off = insn[i].address - (uintptr_t)codePtr;
+
+            // Format raw hex bytes
+            char bytes_str[32] = "";
+            for (size_t j = 0; j < insn[i].size; j++) {
+                char b[4];
+                sprintf(b, "%02X ", insn[i].bytes[j]);
+                strcat(bytes_str, b);
+            }
+            // Align columns
+            while (strlen(bytes_str) < 13) strcat(bytes_str, " ");
+
+            sprintf(line, "+0x%04X\t%s\t%s\t\t%s", (unsigned int)rel_off, bytes_str, insn[i].mnemonic, insn[i].op_str);
+
+            bool highlighted = false;
+            if (isPatched)
+            {
+                size_t instr_offset = insn[i].address - (uintptr_t)codePtr;
+                for (size_t j = 0; j < insn[i].size; j++)
+                {
+                    size_t byte_idx = instr_offset + j;
+                    if (byte_idx < o.bytes.size())
+                    {
+                        // In memory it's the patched byte, in o.bytes it's the original byte
+                        if (codePtr[byte_idx] != o.bytes[byte_idx])
+                        {
+                            highlighted = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (highlighted)
+                ImGui::TextColored(ImVec4(0, 1, 0, 1), "%s", line);
+            else
+                ImGui::Text("%s", line);
+
+            asmStr += line;
+            asmStr += "\n";
+
+            // Stop at common return instructions to "only show this method"
+            if (strcmp(insn[i].mnemonic, "ret") == 0 ||
+                strcmp(insn[i].mnemonic, "bx") == 0 ||
+                (strcmp(insn[i].mnemonic, "pop") == 0 && strstr(insn[i].op_str, "pc") != nullptr))
+            {
+                disasm_count = i + 1;
+                break;
+            }
+        }
+        ImGui::EndChild();
+
+        if (ImGui::Button("Copy Assembly"))
+        {
+            ImGui::SetClipboardText(asmStr.c_str());
+            Tool::AddNotification("Success", "Assembly copied to clipboard!", true, 2.0f);
+        }
+
+        cs_free(insn, disasm_count);
+    }
+    else
+    {
+        ImGui::Text("Failed to disassemble code at %p", codePtr);
+    }
+
+    cs_close(&handle);
+}
+
+void ClassesTab::ShowCodePopup(MethodInfo *method)
+{
+    static ImGuiIO &io = ImGui::GetIO();
+    ImGui::SetNextWindowSizeConstraints(ImVec2(io.DisplaySize.x * 0.8f, 0), ImVec2(io.DisplaySize.x * 0.95f, io.DisplaySize.y * 0.8f));
+    if (ImGui::BeginPopup("CodeGeneratorPopup"))
+    {
+        std::string code = GenerateCppCode(method);
+
+        ImGui::Text("Generated C++ Code:");
+        ImGui::Separator();
+
+        ImGui::BeginChild("CodeArea", ImVec2(ImGui::GetContentRegionAvail().x, 300 * ImGui::GetFont()->Scale));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + ImGui::GetContentRegionAvail().x);
+        ImGui::TextUnformatted(code.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndChild();
+
+        ImGui::Separator();
+        if (ImGui::Button("Copy to Clipboard", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+        {
+            ImGui::SetClipboardText(code.c_str());
+            Tool::AddNotification("Success", "Code copied to clipboard!", true, 2.0f);
+        }
+
+        if (ImGui::Button("Close", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+        {
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::EndPopup();
+    }
+}
+
+std::string ClassesTab::GenerateCppCode(MethodInfo *method)
+{
+    std::stringstream ss;
+    uintptr_t offset = method->getAbsAddress();
+    std::string methodName = method->getName();
+    std::string className = method->getClass()->getName();
+
+    // Remove invalid characters for C++ variable name
+    std::string safeMethodName = methodName;
+    std::string charsToReplace = ".<>` ";
+    for (char c : charsToReplace) {
+        std::replace(safeMethodName.begin(), safeMethodName.end(), c, '_');
+    }
+
+    auto convertType = [](Il2CppType* type) -> std::string {
+        std::string name = type->getName();
+        if (name == "System.Void") return "void";
+        if (name == "System.Boolean") return "bool";
+        if (name == "System.Byte") return "unsigned char";
+        if (name == "System.SByte") return "signed char";
+        if (name == "System.Int16") return "short";
+        if (name == "System.UInt16") return "unsigned short";
+        if (name == "System.Int32") return "int";
+        if (name == "System.UInt32") return "uint";
+        if (name == "System.Int64") return "long long";
+        if (name == "System.UInt64") return "ulong";
+        if (name == "System.Single") return "float";
+        if (name == "System.Double") return "double";
+        if (name == "System.String") return "monoString*";
+        if (type->isEnum()) return "int";
+        if (!type->isPrimitive()) return "void*";
+        return name;
+    };
+
+    std::string returnTypeName = convertType(method->getReturnType());
+    auto params = method->getParamsInfo();
+    bool isVoid = strcmp(method->getReturnType()->getName(), "System.Void") == 0;
+
+    ss << "//" << className << "::" << methodName << "\n";
+    ss << "bool Is" << safeMethodName << " = false;\n";
+    ss << returnTypeName << " (*old_" << safeMethodName << ")(void* instance";
+    for (auto& p : params) ss << ", " << convertType(p.second) << " " << p.first;
+    ss << ");\n";
+
+    ss << returnTypeName << " " << safeMethodName << "(void* instance";
+    for (auto& p : params) ss << ", " << convertType(p.second) << " " << p.first;
+    ss << ") {\n";
+    ss << "\tif (instance != NULL) {\n";
+    ss << "\t\tif (Is" << safeMethodName << ") {\n";
+
+    auto &o = oMap[method];
+    std::string patchValue = o.text;
+
+    auto rawReturnType = method->getReturnType()->getName();
+    if (isVoid) {
+        if (patchValue == "NOP") {
+            ss << "\t\t\treturn;\n";
+        } else {
+            auto &callerParams = paramMap[method];
+            bool hasCallerValues = false;
+            for (int k = 0; k < (int)params.size(); k++) {
+                char paramKey[64]{0};
+                sprintf(paramKey, "%p%s%d", method, params[k].first, k);
+                if (callerParams.count(paramKey) && !callerParams[paramKey].value.empty()) {
+                    hasCallerValues = true;
+                    break;
+                }
+            }
+
+            if (hasCallerValues) {
+                ss << "\t\t\told_" << safeMethodName << "(instance";
+                for (int k = 0; k < (int)params.size(); k++) {
+                    char paramKey[64]{0};
+                    sprintf(paramKey, "%p%s%d", method, params[k].first, k);
+                    std::string val = params[k].first;
+                    if (callerParams.count(paramKey) && !callerParams[paramKey].value.empty()) {
+                        auto &cp = callerParams[paramKey];
+                        auto paramType = params[k].second;
+                        std::string typeName = paramType->getName();
+
+                        if (typeName == "System.Boolean") {
+                            val = (cp.value == "True" ? "true" : "false");
+                        } else if (typeName == "System.String") {
+                            val = "il2cpp_string_new(OBFUSCATE(\"" + cp.value + "\"))";
+                        } else if (!paramType->isPrimitive() && !paramType->isEnum()) {
+                            val = "NULL"; // Avoid hardcoded runtime addresses like 0x7cdbc19910
+                        } else {
+                            val = cp.value;
+                        }
+                    }
+                    ss << ", " << val;
+                }
+                ss << ");\n";
+                ss << "\t\t\treturn;\n";
+            } else {
+                ss << "\t\t\t// Do something\n";
+            }
+        }
+    } else {
+        auto returnTypeObj = method->getReturnType();
+        if (!patchValue.empty()) {
+            if (strcmp(rawReturnType, "System.Boolean") == 0) {
+                ss << "\t\t\treturn " << (patchValue == "True" ? "true" : "false") << "; // true/false.\n";
+            } else if (strcmp(rawReturnType, "System.String") == 0) {
+                ss << "\t\t\treturn il2cpp_string_new(OBFUSCATE(\"" << patchValue << "\"));\n";
+            } else if (!returnTypeObj->isPrimitive() && !returnTypeObj->isEnum()) {
+                ss << "\t\t\treturn NULL;\n";
+            } else {
+                ss << "\t\t\treturn " << patchValue << ";\n";
+            }
+        } else {
+            if (callResults.count(method) && !callResults.at(method).empty()) {
+                std::string lastResult = callResults.at(method).back().first;
+                if (lastResult != "the call returned null") {
+                    if (strcmp(rawReturnType, "System.Boolean") == 0) {
+                        ss << "\t\t\treturn " << (lastResult == "true" || lastResult == "True" ? "true" : "false") << ";\n";
+                    } else if (strcmp(rawReturnType, "System.String") == 0) {
+                        ss << "\t\t\treturn il2cpp_string_new(OBFUSCATE(\"" << lastResult << "\"));\n";
+                    } else if (!returnTypeObj->isPrimitive() && !returnTypeObj->isEnum()) {
+                        ss << "\t\t\treturn NULL;\n";
+                    } else {
+                        ss << "\t\t\treturn " << lastResult << ";\n";
+                    }
+                } else {
+                    ss << "\t\t\t// return ...;\n";
+                }
+            } else {
+                ss << "\t\t\t// return ...;\n";
+            }
+        }
+    }
+
+    ss << "\t\t}\n";
+    ss << "\t}\n";
+    ss << "\treturn old_" << safeMethodName << "(instance";
+    for (size_t i = 0; i < params.size(); ++i) {
+        ss << "," << params[i].first;
+    }
+    ss << ");\n";
+    ss << "}\n\n";
+
+    ss << "DobbyHook((void *)getAbsoluteAddress(targetLibName, 0x" << std::hex << std::uppercase << offset << "), (void *) " << safeMethodName << ", (void **) &old_" << safeMethodName << ");";
+
+    return ss.str();
+}
+
+void ClassesTab::ShowGGPatchPopup(MethodInfo *method)
+{
+    static ImGuiIO &io = ImGui::GetIO();
+    ImGui::SetNextWindowSizeConstraints(ImVec2(io.DisplaySize.x * 0.8f, 0), ImVec2(io.DisplaySize.x * 0.95f, io.DisplaySize.y * 0.8f));
+    if (ImGui::BeginPopup("GGPatchPopup"))
+    {
+        std::string code = GenerateGGPatchCode(method);
+
+        ImGui::Text("Generated GG Patch Script:");
+        ImGui::Separator();
+
+        ImGui::BeginChild("GGCodeArea", ImVec2(ImGui::GetContentRegionAvail().x, 300 * ImGui::GetFont()->Scale));
+        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + ImGui::GetContentRegionAvail().x);
+        ImGui::TextUnformatted(code.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndChild();
+
+        ImGui::Separator();
+        if (ImGui::Button("Copy to Clipboard", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+        {
+            ImGui::SetClipboardText(code.c_str());
+            Tool::AddNotification("Success", "Script copied to clipboard!", true, 2.0f);
+        }
+
+        if (ImGui::Button("Close", ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+        {
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::EndPopup();
+    }
+}
+
+std::string ClassesTab::GenerateGGPatchCode(MethodInfo *method)
+{
+    constexpr const char *targetLibName = "libil2cpp.so";
+    std::stringstream ss;
+    uintptr_t relOffset = method->getAbsAddress();
+    auto &o = oMap[method];
+    std::vector<uint8_t> activePatchBytes;
+    if (!o.bytes.empty() && method->methodPointer)
+    {
+        const auto *liveBytes = static_cast<const uint8_t *>(method->methodPointer);
+        activePatchBytes.assign(liveBytes, liveBytes + o.bytes.size());
+    }
+
+    // Auto-detect working ELF index for libil2cpp.so within its own ranges list
+    int elfIndex = 1;
+    FILE *fp = fopen("/proc/self/maps", "rt");
+    if (fp) {
+        char line[512];
+        int il2cppSegmentIdx = 0;
+        uintptr_t lastEnd = 0;
+        char lastPerms[8] = "";
+
+        while (fgets(line, sizeof(line), fp)) {
+            if (strstr(line, targetLibName)) {
+                uintptr_t start, end;
+                char perms[8];
+                if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %7s", &start, &end, perms) < 3) continue;
+
+                // Game Guardian merges adjacent segments of the same file if perms match
+                if (start != lastEnd || strcmp(perms, lastPerms) != 0) {
+                    il2cppSegmentIdx++;
+                }
+
+                if (strstr(perms, "x")) { // Executable segment
+                    elfIndex = il2cppSegmentIdx;
+                    break;
+                }
+
+                lastEnd = end;
+                strcpy(lastPerms, perms);
+            }
+        }
+        fclose(fp);
+    }
+
+    ss << "-- GG Script Header\n";
+    ss << "function setValues(address, flags, value) gg.setValues({[1] = {address = address, flags = flags, value = value}}) end\n";
+    ss << "il2cpp = gg.getRangesList(\"" << (const char*)targetLibName << "\")[" << elfIndex << "].start\n\n";
+
+    auto addPatchLine = [&](uintptr_t offset, const std::string& asmLine) {
+        ss << "setValues(il2cpp + 0x" << std::hex << std::uppercase << relOffset;
+        uintptr_t diff = offset - relOffset;
+        if (diff > 0) ss << " + " << std::dec << diff;
+        ss << ", 4, \"~A" << (sizeof(void*) == 8 ? "8 " : "4 ") << asmLine << "\")\n";
+    };
+
+    if (!activePatchBytes.empty()) {
+        csh handle;
+        cs_err err;
+#if defined(__aarch64__)
+        err = cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &handle);
+#else
+        err = cs_open(CS_ARCH_ARM, CS_MODE_ARM, &handle);
+#endif
+        if (err == CS_ERR_OK) {
+            cs_insn *insn;
+            size_t count = cs_disasm(handle, activePatchBytes.data(), activePatchBytes.size(), 0, 0, &insn);
+            if (count > 0) {
+                ss << "-- GG Patch for " << method->getName() << " (from Tool Patch)\n";
+                for (size_t i = 0; i < count; i++) {
+                    std::string instruction = std::string(insn[i].mnemonic) + " " + insn[i].op_str;
+                    std::transform(instruction.begin(), instruction.end(), instruction.begin(), ::toupper);
+                    addPatchLine(relOffset + insn[i].address, instruction);
+                }
+                cs_free(insn, count);
+            }
+            cs_close(&handle);
+        }
+    } else {
+        // No hardware patch, try generating one from Caller Context
+        auto rawReturnType = method->getReturnType()->getName();
+        bool isVoid = strcmp(rawReturnType, "System.Void") == 0;
+
+        if (!isVoid && callResults.count(method) && !callResults.at(method).empty()) {
+            std::string lastResult = callResults.at(method).back().first;
+            if (lastResult != "the call returned null") {
+                ss << "-- GG Patch for " << method->getName() << " (from Caller Value)\n";
+#if defined(__aarch64__)
+                if (strcmp(rawReturnType, "System.Boolean") == 0) {
+                    addPatchLine(relOffset, (lastResult == "true" || lastResult == "True") ? "MOV W0, #1" : "MOV W0, #0");
+                    addPatchLine(relOffset + 4, "RET");
+                } else if (strcmp(rawReturnType, "System.Int32") == 0 || strcmp(rawReturnType, "System.UInt32") == 0) {
+                    addPatchLine(relOffset, "MOV W0, #" + lastResult);
+                    addPatchLine(relOffset + 4, "RET");
+                } else {
+                    ss << "-- Manual edit required for type: " << rawReturnType << "\n";
+                }
+#endif
+            }
+        }
+    }
+
+    if (ss.str().find("setValues(il2cpp") == std::string::npos) {
+        ss << "-- No active patch or caller value found for " << method->getName() << "\n";
+    }
+
+    return ss.str();
+}
+
+
+
 
 const ClassesTab::MethodParamList &ClassesTab::getCachedParams(MethodInfo *method)
 {
@@ -1750,6 +2346,35 @@ void ensureIfValueType(Il2CppObject *currentObj, std::vector<std::string> &paths
     }
 }
 
+static int GetInspectorCategory(Il2CppObject *object, const std::string &key,
+                                const nlohmann::ordered_json &value)
+{
+    std::istringstream keyParts(key);
+    std::string typeName;
+    std::string fieldName;
+    keyParts >> typeName >> fieldName;
+
+    if (!fieldName.empty() && object && object->klass)
+    {
+        auto field = object->klass->getField(fieldName.c_str());
+        if (field && field->getType() && field->getType()->isEnum())
+            return 5;
+    }
+    if (value.is_object() || value.is_array())
+        return 6;
+    if (value.is_boolean())
+        return 0;
+    if (value.is_number_float())
+        return 2;
+    if (value.is_number_integer() || value.is_number_unsigned())
+        return 1;
+    if (value.is_string())
+        return 3;
+    if (value.is_null())
+        return 4;
+    return 7;
+}
+
 void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
 {
     // auto &paths = tool.dataMap[object].second;
@@ -1838,6 +2463,28 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
     ImGui::Separator();
     ImGui::PopStyleColor();
     static PopUpSelector poper;
+    static const char *inspectorCategories[] = {"Bool", "Integer", "Float", "String", "Null", "Enum",
+                                                 "Object / Array", "Other"};
+    static int inspectorFilter = 0;
+    const nlohmann::ordered_json &current = getJsonObject(rootObj);
+    int categoryCounts[8]{};
+    for (auto &[entryKey, entryValue] : current.items())
+        ++categoryCounts[GetInspectorCategory(currentObj, entryKey, entryValue)];
+
+    const char *filterPreview = inspectorFilter == 0 ? "All types" : inspectorCategories[inspectorFilter - 1];
+    if (ImGui::BeginCombo("Type filter", filterPreview))
+    {
+        if (ImGui::Selectable("All types", inspectorFilter == 0))
+            inspectorFilter = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            char label[64];
+            snprintf(label, sizeof(label), "%s (%d)", inspectorCategories[i], categoryCounts[i]);
+            if (ImGui::Selectable(label, inspectorFilter == i + 1))
+                inspectorFilter = i + 1;
+        }
+        ImGui::EndCombo();
+    }
     if (ImGui::BeginTable("sometable", 1))
     {
         ImGui::TableNextRow();
@@ -1846,14 +2493,25 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
                           ImVec2(0, ImGui::GetContentRegionAvail().y - (ImGui::GetFontSize() * 1.8f) * 2.f), 0,
                           ImGuiWindowFlags_HorizontalScrollbar);
 
-        const nlohmann::ordered_json &current = getJsonObject(rootObj);
         if (current.empty())
         {
             ImGui::Text("Empty");
         }
 
-        for (auto &[key, value] : current.items())
+        for (int category = 0; category < 8; ++category)
         {
+            if (inspectorFilter != 0 && inspectorFilter != category + 1)
+                continue;
+            char categoryLabel[64];
+            snprintf(categoryLabel, sizeof(categoryLabel), "%s (%d)", inspectorCategories[category],
+                     categoryCounts[category]);
+            if (!categoryCounts[category] || !ImGui::CollapsingHeader(categoryLabel, ImGuiTreeNodeFlags_DefaultOpen))
+                continue;
+
+            for (auto &[key, value] : current.items())
+            {
+                if (GetInspectorCategory(currentObj, key, value) != category)
+                    continue;
             // int count = 0;
             if (value.is_object() || value.is_array())
             {
@@ -2029,6 +2687,7 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             // ImGui::PushStyleColor(ImGuiCol_Separator, colors[paths.size() % 8]);
             ImGui::Separator();
             // ImGui::PopStyleColor();
+            }
         }
 
         ImGui::ScrollWhenDraggingOnVoid();
