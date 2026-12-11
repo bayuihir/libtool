@@ -21,14 +21,46 @@ namespace Keyboard
     void Open(const char *text, const std::function<void(const std::string &)> &callback)
     {
         LOGD("Keyboard Open");
-        openedKeyboard = TouchScreenKeyboard->invoke_static_method<Il2CppObject *>("Open", Il2cpp::NewString(text), 0,
-                                                                                   0, 0, 0, Il2cpp::NewString(""), 0);
+        if (!TouchScreenKeyboard)
+        {
+            LOGE("TouchScreenKeyboard class is not initialized");
+            return;
+        }
+        if (openedKeyboard)
+        {
+            LOGE("Keyboard is already open");
+            return;
+        }
+
+        auto openMethod = TouchScreenKeyboard->getMethod("Open");
+        if (!openMethod)
+        {
+            LOGE("Failed to find keyboard open method");
+            return;
+        }
+        openedKeyboard = openMethod->invoke_static<Il2CppObject *>(Il2cpp::NewString(text), 0, 0, 0, 0,
+                                                                   Il2cpp::NewString(""), 0);
+        if (!openedKeyboard)
+        {
+            LOGE("Failed to open keyboard");
+            return;
+        }
         lastCallback = callback;
     }
 
     void Reset()
     {
         lastCallback = nullptr;
+        if (!openedKeyboard)
+        {
+            return;
+        }
+        if (!openedKeyboard->klass)
+        {
+            LOGE("Opened keyboard has no class");
+            openedKeyboard = nullptr;
+            return;
+        }
 
         // private System.Void Destroy(); // 0x28c52e8
         // protected override System.Void Finalize(); // 0x28c53b4
@@ -49,7 +81,17 @@ namespace Keyboard
     {
         if (openedKeyboard)
         {
+            if (!TouchScreenKeyboard)
+            {
+                LOGE("TouchScreenKeyboard class is not initialized");
+                return Reset();
+            }
             static auto get_statusMethod = TouchScreenKeyboard->getMethod("get_status");
+            if (!get_statusMethod)
+            {
+                LOGE("Failed to find keyboard status method");
+                return Reset();
+            }
             // static auto get_status = (TouchScreenKeyboardStatus(*)(void *, MethodInfo *, Il2CppObject *,
             //                                                        void *))get_statusMethod->invoker_method;
             TouchScreenKeyboardStatus status = Canceled;
@@ -85,8 +127,18 @@ namespace Keyboard
             if (status == Done)
             {
                 static auto get_textMethod = TouchScreenKeyboard->getMethod("get_text");
+                if (!get_textMethod)
+                {
+                    LOGE("Failed to find keyboard text method");
+                    return Reset();
+                }
                 static auto get_text =
                     (Il2CppString * (*)(void *, MethodInfo *, Il2CppObject *, void *)) get_textMethod->invoker_method;
+                if (!get_text)
+                {
+                    LOGE("Failed to resolve keyboard text invoker");
+                    return Reset();
+                }
                 Il2CppString *text = nullptr;
                 if (check)
                 {
@@ -95,6 +147,11 @@ namespace Keyboard
                 else
                 {
                     text = get_text(get_textMethod->methodPointer, get_textMethod, openedKeyboard, nullptr);
+                }
+                if (!text)
+                {
+                    LOGE("Failed to get keyboard text");
+                    return Reset();
                 }
 
                 auto result = text->to_string();

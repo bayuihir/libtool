@@ -1,3 +1,9 @@
+1.0
+- Fix force close when searching classes and inspecting objects
+- Replace the class filter button with a search field and move filter options beside it
+- Move the Fullscreen checkbox to Settings below Show Demo Window
+- Add safer keyboard state and method checks to prevent null dereference crashes
+
 v0.9
 - Long press on Filter button will open the keyboard with filter text
 - Open new tab if inspected object is held

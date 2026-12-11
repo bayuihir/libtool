@@ -188,15 +188,6 @@ void draw_thread()
         if (ImGui::BeginTabItem("Tools", nullptr, changeToToolsTab ? ImGuiTabItemFlags_SetSelected : 0))
         {
             changeToToolsTab = false;
-            if (ImGui::Checkbox("Fullscreen", &fullScreen))
-            {
-                if (fullScreen)
-                {
-                    lastSize = ImGui::GetWindowSize();
-                    lastPos = ImGui::GetWindowPos();
-                }
-                resetWindow = true;
-            }
             Tool::Draw();
             ImGui::EndTabItem();
         }
@@ -342,6 +333,15 @@ void draw_thread()
             {
             }
 #endif
+            if (ImGui::Checkbox("Fullscreen", &fullScreen))
+            {
+                if (fullScreen)
+                {
+                    lastSize = ImGui::GetWindowSize();
+                    lastPos = ImGui::GetWindowPos();
+                }
+                resetWindow = true;
+            }
             ImGui::Separator();
             ImGui::Text("Info");
             static auto packageName = Il2cpp::getPackageName();

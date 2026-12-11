@@ -16,6 +16,7 @@
 #include <thread>
 #include <unordered_map>
 #include <sstream>
+#include <utility>
 
 extern "C"
 {
@@ -147,19 +148,32 @@ void ClassesTab::ImGuiObjectSelector(int id, Il2CppClass *klass, const char *pre
                                      std::function<void(Il2CppObject *)> onSelect, bool canNew)
 {
     ImGui::PushID(id);
+    static std::mutex objectMapMutex;
     static std::unordered_map<void *, bool> scanState;
-    auto &scanning = scanState[klass];
     if (ImGui::Button("Find Objects"))
     {
-        scanning = true;
-        std::thread(
-            [&scanning](Il2CppClass *klass)
+        bool shouldScan = false;
+        {
+            std::lock_guard<std::mutex> lock(objectMapMutex);
+            shouldScan = !scanState[klass];
+            if (shouldScan)
             {
-                objectMap[klass] = Il2cpp::GC::FindObjects(klass);
-                scanning = false;
-            },
-            klass)
-            .detach();
+                scanState[klass] = true;
+            }
+        }
+
+        if (shouldScan)
+        {
+            std::thread(
+                [klass]()
+                {
+                    auto objects = Il2cpp::GC::FindObjects(klass);
+                    std::lock_guard<std::mutex> lock(objectMapMutex);
+                    objectMap[klass] = std::move(objects);
+                    scanState[klass] = false;
+                })
+                .detach();
+        }
     }
     ImGui::PopID();
     ImGuiIO &io = ImGui::GetIO();
@@ -167,7 +181,13 @@ void ClassesTab::ImGuiObjectSelector(int id, Il2CppClass *klass, const char *pre
     float height = io.DisplaySize.y;
     // FIXME: DRY!!
     {
-        auto &objects = objectMap[klass];
+        std::vector<Il2CppObject *> objects;
+        bool scanning = false;
+        {
+            std::lock_guard<std::mutex> lock(objectMapMutex);
+            objects = objectMap[klass];
+            scanning = scanState[klass];
+        }
         ImGui::SetNextWindowSizeConstraints(ImVec2(-1, 0), ImVec2(-1, height / 3));
         ImGui::BeginChild("##ScrollingObjects", ImVec2(width / 1.4f, 0), ImGuiChildFlags_AutoResizeY);
         {
@@ -2069,19 +2089,21 @@ void ClassesTab::Draw(int index, bool closeable)
             FilterClasses(filter);
         }
 
-        char filterBuffer[256];
-        sprintf(filterBuffer, "Filter : %s | %zu of %zu", filter.empty() ? "(none)" : filter.c_str(),
-                filteredClasses.size(), classes.size());
-        if (ImGui::Button(filterBuffer, ImVec2(ImGui::GetContentRegionAvail().x, 0.0f)) && !Keyboard::IsOpen())
+        char filterBuffer[256]{};
+        if (filter != filterBuffer)
         {
-            Keyboard::Open(
-                [this](const std::string &text)
-                {
-                    filter = text;
-                    FilterClasses(filter);
-                });
+            snprintf(filterBuffer, sizeof(filterBuffer), "%s", filter.c_str());
         }
-        if (!Keyboard::IsOpen() && ImGui::IsItemHeld())
+
+        const float optionsWidth =
+            ImGui::CalcTextSize("Options").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+        const float searchWidth =
+            std::max(0.0f, ImGui::GetContentRegionAvail().x - optionsWidth -
+                               ImGui::GetStyle().ItemSpacing.x);
+        ImGui::SetNextItemWidth(searchWidth);
+        ImGui::InputTextWithHint("##ClassSearch", "Search classes", filterBuffer, sizeof(filterBuffer),
+                                 ImGuiInputTextFlags_ReadOnly);
+        if (ImGui::IsItemClicked() && !Keyboard::IsOpen())
         {
             Keyboard::Open(filter.c_str(),
                            [this](const std::string &text)
@@ -2090,7 +2112,8 @@ void ClassesTab::Draw(int index, bool closeable)
                                FilterClasses(filter);
                            });
         }
-        if (ImGui::Button("Filter Options"))
+        ImGui::SameLine();
+        if (ImGui::Button("Options"))
         {
             ImGui::OpenPopup("FilterOptions");
         }
