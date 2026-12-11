@@ -13,6 +13,7 @@
 #include <set>
 #include <span>
 #include <thread>
+#include <utility>
 
 // __attribute__((visibility("default"))) float placeholder()
 // {
@@ -301,6 +302,198 @@ namespace Tool
                 }
             }
             ImGui::EndTabBar();
+        }
+    }
+
+    void Tracing(bool &changeToToolsTab)
+    {
+        static std::atomic<bool> processing = false;
+        static std::atomic<int> progress = 0;
+        static std::atomic<int> maxProgress = 0;
+        static std::vector<MethodInfo *> tracedMethods;
+
+        auto &tab = GetFirstTab();
+        const bool disabled = processing.load();
+        if (disabled)
+        {
+            ImGui::BeginDisabled();
+        }
+
+        char label[12]{0};
+        snprintf(label, sizeof(label), "%s", tab.traceState ? "Restore" : "Trace all");
+        if (ImGui::Button(label))
+        {
+            if (!tab.traceState)
+            {
+                ImGui::OpenPopup("TracingConfirmPopup");
+            }
+            else
+            {
+                tab.traceState = false;
+                auto methods = tracedMethods;
+                processing.store(true);
+                maxProgress.store(static_cast<int>(methods.size()));
+                progress.store(0);
+                std::thread(
+                    [methods = std::move(methods)]() mutable
+                    {
+                        LOGD("Restoring all methods...");
+                        for (auto method : methods)
+                        {
+                            ToggleHooker(method);
+                            progress.fetch_add(1);
+                        }
+                        LOGD("Restored %zu methods", methods.size());
+                        tracedMethods.clear();
+                        processing.store(false);
+                        maxProgress.store(0);
+                        progress.store(0);
+                        LOGD("Done");
+                    })
+                    .detach();
+            }
+        }
+
+        if (disabled)
+        {
+            ImGui::EndDisabled();
+        }
+
+        if (ImGui::BeginPopup("TracingConfirmPopup"))
+        {
+            ImGui::TextColored(ImVec4(0.8f, 0.8f, 0.0f, 1.0f), "WARNING: There's a high-risk of crash");
+            if (ImGui::Button("Continue?"))
+            {
+                tab.traceState = true;
+                auto filteredClasses = tab.filteredClasses;
+                auto methodMap = tab.methodMap;
+                for (auto klass : filteredClasses)
+                {
+                    ClassesTab::states[klass] = true;
+                }
+
+                processing.store(true);
+                maxProgress.store(0);
+                progress.store(0);
+                std::thread(
+                    [filteredClasses = std::move(filteredClasses),
+                     methodMap = std::move(methodMap)]() mutable
+                    {
+                        LOGD("Tracing all methods...");
+                        int count = 0;
+                        for (auto klass : filteredClasses)
+                        {
+                            for (auto &[method, paramsInfo] : methodMap[klass])
+                            {
+                                if (!method->methodPointer && !Il2cpp::GetIsMethodInflated(method))
+                                    continue;
+                                ++count;
+                            }
+                        }
+                        maxProgress.store(count);
+
+                        std::vector<MethodInfo *> methods;
+                        for (auto klass : filteredClasses)
+                        {
+                            for (auto &[method, paramsInfo] : methodMap[klass])
+                            {
+                                if (!method->methodPointer && !Il2cpp::GetIsMethodInflated(method))
+                                    continue;
+
+                                if (ToggleHooker(method, 1))
+                                {
+                                    methods.push_back(method);
+                                }
+                                progress.fetch_add(1);
+                            }
+                        }
+                        tracedMethods = std::move(methods);
+                        LOGD("Traced %zu methods", tracedMethods.size());
+                        processing.store(false);
+                        maxProgress.store(0);
+                        progress.store(0);
+                        LOGD("Done");
+                    })
+                    .detach();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        if (processing.load())
+        {
+            ImGui::Text("Processing %d of %d ...", progress.load(), maxProgress.load());
+        }
+
+        ImGui::Separator();
+        ImGui::Text("Traced method count : %zu", hookerMap.size());
+        std::vector<HookerData *> sortedHooker;
+        for (auto &[name, data] : hookerMap)
+        {
+            if (data.hitCount > 0)
+            {
+                sortedHooker.push_back(&data);
+            }
+        }
+
+        if (sortedHooker.empty())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 0, 0, 255));
+            ImGui::Text("No traced method has been called yet");
+            ImGui::PopStyleColor();
+            return;
+        }
+
+        if (ImGui::Button("Quick Restore"))
+        {
+            ImGui::OpenPopup("QuickRestorePopup");
+        }
+        std::sort(sortedHooker.begin(), sortedHooker.end(),
+                  [](const HookerData *a, const HookerData *b) { return a->hitCount > b->hitCount; });
+        ImGui::BeginChild("TracerList", ImVec2(0, 0), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_HorizontalScrollbar);
+        for (auto v : sortedHooker)
+        {
+            char label[256]{0};
+            snprintf(label, sizeof(label), "%s::%s (%dx)###%p", v->method->getClass()->getName(),
+                     v->method->getName(), v->hitCount, v->method);
+
+            ImGui::PushID(v->method);
+            bool opened = tab.MethodViewer(v->method->getClass(), v->method, tab.getCachedParams(v->method));
+            if (!opened && !changeToToolsTab && ImGui::IsItemHeld())
+            {
+                LOGD("IsItemHeld %s", v->method->getName());
+                changeToToolsTab = true;
+                OpenNewTabFromClass(v->method->getClass()).setOpenedTab = true;
+                ImGui::PopID();
+                break;
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+
+        static auto &io = ImGui::GetIO();
+        ImGui::SetNextWindowSizeConstraints(ImVec2(io.DisplaySize.x / 1.2f, 0),
+                                            ImVec2(io.DisplaySize.x / 1.2f, io.DisplaySize.y / 2));
+        if (ImGui::BeginPopup("QuickRestorePopup",
+                              ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_MenuBar))
+        {
+            HookerData *toBeErased = nullptr;
+            for (auto v : sortedHooker)
+            {
+                char label[256]{0};
+                snprintf(label, sizeof(label), "%s::%s (%dx)###%p", v->method->getClass()->getName(),
+                         v->method->getName(), v->hitCount, v->method);
+                if (ImGui::Button(label, ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+                {
+                    toBeErased = v;
+                }
+            }
+            if (toBeErased)
+            {
+                ToggleHooker(toBeErased->method, 0);
+            }
+            ImGui::EndPopup();
         }
     }
 

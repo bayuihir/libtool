@@ -29,6 +29,7 @@ namespace Tool
     void Init(Il2CppImage *image, std::vector<Il2CppImage *> images);
     void FilterClasses(const std::string &filter);
     void Draw();
+    void Tracing(bool &changeToToolsTab);
     void Tracer();
     void Hooker();
     void GameObjects();

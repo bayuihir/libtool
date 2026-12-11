@@ -1,3 +1,9 @@
+1.1
+- Combine Tracer and Tracing into one tab
+- Add Settings checkboxes to show or hide Tracing, Dumper, and Strings tabs
+- Fix keyboard live text sync and force close when pressing OK
+- Set Image selector and search bar width to 900px and Options width to 120px
+
 1.0
 - Fix force close when searching classes and inspecting objects
 - Replace the class filter button with a search field and move filter options beside it

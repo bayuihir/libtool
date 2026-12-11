@@ -48,6 +48,9 @@ extern ImVec2 initialScreenSize;
 bool collapsed = false;
 bool fullScreen = false;
 bool resetWindow = false;
+bool tracingTabEnabled = true;
+bool dumperTabEnabled = true;
+bool stringsTabEnabled = true;
 int selectedScale = 3;
 int selectedTheme = 0;
 
@@ -192,92 +195,17 @@ void draw_thread()
             ImGui::EndTabItem();
         }
 
-        if (!hookerMap.empty())
+        if (tracingTabEnabled && ImGui::BeginTabItem("Tracing"))
         {
-            if (ImGui::BeginTabItem("Tracer"))
-            {
-                ImGui::Text("Traced method count : %zu", hookerMap.size());
-                std::vector<HookerData *> sortedHooker;
-                for (auto &[name, data] : hookerMap)
-                {
-                    if (data.hitCount > 0)
-                        sortedHooker.push_back(&data);
-                }
-                if (!sortedHooker.empty())
-                {
-                    if (ImGui::Button("Quick Restore"))
-                    {
-                        ImGui::OpenPopup("QuickRestorePopup");
-                    }
-                    std::sort(sortedHooker.begin(), sortedHooker.end(),
-                              [](const HookerData *a, const HookerData *b) { return a->hitCount > b->hitCount; });
-                    ImGui::BeginChild("TracerList", ImVec2(0, 0), ImGuiChildFlags_None,
-                                      ImGuiWindowFlags_HorizontalScrollbar);
-                    auto &tab = Tool::GetFirstTab();
-                    for (auto v : sortedHooker)
-                    {
-                        char label[256]{0};
-                        sprintf(label, "%s::%s (%dx)###%p", v->method->getClass()->getName(), v->method->getName(),
-                                v->hitCount, v->method);
-                        // if (ImGui::Button(label, ImVec2(ImGui::GetContentRegionAvail().x, 0)))
-                        // {
-                        //     toBeErased = v;
-                        // }
-
-                        ImGui::PushID(v->method);
-                        bool opened =
-                            tab.MethodViewer(v->method->getClass(), v->method, tab.getCachedParams(v->method));
-                        if (!opened && !changeToToolsTab && ImGui::IsItemHeld())
-                        {
-                            LOGD("IsItemHeld %s", v->method->getName());
-                            changeToToolsTab = true;
-                            Tool::OpenNewTabFromClass(v->method->getClass()).setOpenedTab = true;
-                            ;
-                            ImGui::PopID();
-                            break;
-                        }
-                        ImGui::PopID();
-                    }
-                    ImGui::EndChild();
-                    static auto &io = ImGui::GetIO();
-                    ImGui::SetNextWindowSizeConstraints(ImVec2(io.DisplaySize.x / 1.2f, 0),
-                                                        ImVec2(io.DisplaySize.x / 1.2f, io.DisplaySize.y / 2));
-                    if (ImGui::BeginPopup("QuickRestorePopup",
-                                          ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_MenuBar))
-                    {
-                        HookerData *toBeErased = nullptr;
-                        for (auto v : sortedHooker)
-                        {
-                            char label[256]{0};
-                            sprintf(label, "%s::%s (%dx)###%p", v->method->getClass()->getName(), v->method->getName(),
-                                    v->hitCount, v->method);
-                            if (ImGui::Button(label, ImVec2(ImGui::GetContentRegionAvail().x, 0)))
-                            {
-                                toBeErased = v;
-                            }
-                        }
-                        if (toBeErased)
-                        {
-                            Tool::ToggleHooker(toBeErased->method, 0);
-                        }
-                        ImGui::EndPopup();
-                    }
-                }
-                else
-                {
-                    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 0, 0, 255));
-                    ImGui::Text("No traced method has been called yet");
-                    ImGui::PopStyleColor();
-                }
-                ImGui::EndTabItem();
-            }
+            Tool::Tracing(changeToToolsTab);
+            ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Dumper"))
+        if (dumperTabEnabled && ImGui::BeginTabItem("Dumper"))
         {
             Tool::Dumper();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Strings"))
+        if (stringsTabEnabled && ImGui::BeginTabItem("Strings"))
         {
             Tool::Strings();
             ImGui::EndTabItem();
@@ -328,6 +256,20 @@ void draw_thread()
                 ImGui::EndCombo();
             }
             ImGui::Checkbox("Enable if keyboard input is not being received", &Keyboard::check);
+            ImGui::Separator();
+            ImGui::Text("Tabs");
+            if (ImGui::Checkbox("Tracing", &tracingTabEnabled))
+            {
+                ConfigSet("tracingTabEnabled", tracingTabEnabled);
+            }
+            if (ImGui::Checkbox("Dumper", &dumperTabEnabled))
+            {
+                ConfigSet("dumperTabEnabled", dumperTabEnabled);
+            }
+            if (ImGui::Checkbox("Strings", &stringsTabEnabled))
+            {
+                ConfigSet("stringsTabEnabled", stringsTabEnabled);
+            }
 #ifdef __DEBUG__
             if (ImGui::Checkbox("Show Demo Window", &showDemoWindow))
             {
@@ -493,6 +435,9 @@ void on_init()
         ConfigSet("selectedScale", selectedScale);
     }
     doChangeScale = true;
+    tracingTabEnabled = ConfigGet<bool>("tracingTabEnabled", true);
+    dumperTabEnabled = ConfigGet<bool>("dumperTabEnabled", true);
+    stringsTabEnabled = ConfigGet<bool>("stringsTabEnabled", true);
 
     LOGD("HOOKING...");
 

@@ -2061,8 +2061,11 @@ void ClassesTab::Draw(int index, bool closeable)
                                                setOpenedTab ? ImGuiTabItemFlags_SetSelected : 0)))
     {
         setOpenedTab = false;
+        constexpr float controlWidth = 900.0f;
+
         ImGui::BeginDisabled(includeAllImages);
         ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(-1, io.DisplaySize.y / 1.5f));
+        ImGui::PushItemWidth(controlWidth);
         if (ImGui::BeginCombo("Image##ImageSelector", selectedImage->getName()))
         {
 
@@ -2082,6 +2085,7 @@ void ClassesTab::Draw(int index, bool closeable)
             }
             ImGui::EndCombo();
         }
+        ImGui::PopItemWidth();
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Checkbox("All", &includeAllImages))
@@ -2095,14 +2099,10 @@ void ClassesTab::Draw(int index, bool closeable)
             snprintf(filterBuffer, sizeof(filterBuffer), "%s", filter.c_str());
         }
 
-        const float optionsWidth =
-            ImGui::CalcTextSize("Options").x + ImGui::GetStyle().FramePadding.x * 2.0f;
-        const float searchWidth =
-            std::max(0.0f, ImGui::GetContentRegionAvail().x - optionsWidth -
-                               ImGui::GetStyle().ItemSpacing.x);
-        ImGui::SetNextItemWidth(searchWidth);
+        ImGui::PushItemWidth(controlWidth);
         ImGui::InputTextWithHint("##ClassSearch", "Search classes", filterBuffer, sizeof(filterBuffer),
                                  ImGuiInputTextFlags_ReadOnly);
+        ImGui::PopItemWidth();
         if (ImGui::IsItemClicked() && !Keyboard::IsOpen())
         {
             Keyboard::Open(filter.c_str(),
@@ -2113,116 +2113,11 @@ void ClassesTab::Draw(int index, bool closeable)
                            });
         }
         ImGui::SameLine();
-        if (ImGui::Button("Options"))
+        if (ImGui::Button("Options", ImVec2(230.0f, 0.0f)))
         {
             ImGui::OpenPopup("FilterOptions");
         }
 
-        {
-            static bool processing = false;
-            ImGui::SameLine();
-            char label[12]{0};
-            if (!traceState)
-                sprintf(label, "Trace all");
-            else
-                sprintf(label, "Restore");
-
-            bool disabled = false;
-            if (processing)
-            {
-                disabled = true; // creating variable because `processing` could be set to false and we don't call
-                                 // `EndDisabled`
-                ImGui::BeginDisabled();
-            }
-            if (ImGui::Button(label))
-            {
-                {
-                    if (!traceState)
-                    {
-                        ImGui::OpenPopup("ConfirmPopup");
-                    }
-                    else
-                    {
-                        traceState = false;
-                        std::thread hookThread(
-                            [this]
-                            {
-                                LOGD("Restoring all methods...");
-                                processing = true;
-                                maxProgress = tracedMethods.size();
-                                for (auto method : tracedMethods)
-                                {
-                                    Tool::ToggleHooker(method);
-                                }
-                                LOGD("Restored %zu methods", tracedMethods.size());
-                                tracedMethods.clear();
-                                processing = false;
-                                maxProgress = 0;
-                                progress = 0;
-                                LOGD("Done");
-                            });
-                        hookThread.detach();
-                    }
-                }
-            }
-
-            if (disabled)
-                ImGui::EndDisabled();
-
-            if (ImGui::BeginPopup("ConfirmPopup"))
-            {
-                ImGui::TextColored(ImVec4(0.8, 0.8, 0, 1), "WARNING: There's a high-risk of crash");
-                if (ImGui::Button("Continue?"))
-                {
-                    traceState = true;
-                    std::thread hookThread(
-                        [this]
-                        {
-                            LOGD("Tracing all methods...");
-                            for (auto &klass : filteredClasses)
-                            {
-                                for (auto &[method, paramsInfo] : methodMap[klass])
-                                {
-                                    if (!method->methodPointer && !Il2cpp::GetIsMethodInflated(method))
-                                        continue;
-
-                                    maxProgress++;
-                                }
-                            }
-                            processing = true;
-                            for (auto &klass : filteredClasses)
-                            {
-                                states[klass] = true;
-                                for (auto &[method, paramsInfo] : methodMap[klass])
-                                {
-                                    if (!method->methodPointer && !Il2cpp::GetIsMethodInflated(method))
-                                        continue;
-
-                                    if (Tool::ToggleHooker(method, 1))
-                                    {
-                                        tracedMethods.push_back(method);
-                                    }
-                                    progress++;
-                                }
-                            }
-                            LOGD("Traced %zu methods", tracedMethods.size());
-
-                            processing = false;
-                            maxProgress = 0;
-                            progress = 0;
-                            LOGD("Done");
-                        });
-                    hookThread.detach();
-                    ImGui::CloseCurrentPopup();
-                }
-                ImGui::EndPopup();
-            }
-            if (processing)
-            {
-                ImGui::SameLine();
-                ImGui::Text("Processing %d of %d ...", progress, maxProgress);
-            }
-        }
         if (ImGui::BeginPopup("FilterOptions"))
         {
             if (ImGui::Checkbox("Case-Sensitive", &caseSensitive))

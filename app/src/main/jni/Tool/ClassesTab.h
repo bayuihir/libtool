@@ -45,7 +45,6 @@ struct ClassesTab
     std::vector<Class> classes{};
     std::vector<Class> filteredClasses{};
     std::vector<Il2CppClass *> tracer{};
-    std::vector<MethodInfo *> tracedMethods;
 
     static std::unordered_map<Il2CppClass *, std::vector<Il2CppObject *>> objectMap;
     static std::unordered_map<Il2CppClass *, std::vector<Il2CppObject *>> newObjectMap;
@@ -109,8 +108,6 @@ struct ClassesTab
     int selectedImageIndex = -1;
     bool traceState = false;
 
-    int maxProgress = 0;
-    int progress = 0;
     void Draw(int index = -1, bool closeable = false);
 
     bool opened = true;
