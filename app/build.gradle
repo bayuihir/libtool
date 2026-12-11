@@ -161,7 +161,7 @@ task sendToPhone {
         def packageLibPath = getPackageLibPath(packagePath)
 
         def flavor = project.hasProperty("release") ? "release" : "debug"
-        def libName = "libTool.so"
+        def libName = "libBayo.so"
         def libPath = new File("${layout.buildDirectory.dir("intermediates/stripped_native_libs/$flavor/out/lib").get().asFile.absolutePath}")
         if (!libPath.exists()) throw new GradleException("lib files not found")
         def libFiles = fileTree(libPath).matching {
@@ -202,7 +202,7 @@ tasks.configureEach { task ->
 
 
 
-        def libName = "libTool.so"
+        def libName = "libBayo.so"
         def libPath = new File("${layout.buildDirectory.dir("intermediates/stripped_native_libs/$flavor/out/lib").get().asFile.absolutePath}")
         def dst = project.file("../out/${flavor}")
         //copy everything in libPath to dst

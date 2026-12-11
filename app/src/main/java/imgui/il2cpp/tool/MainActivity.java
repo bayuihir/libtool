@@ -17,7 +17,7 @@ import androidx.annotation.Keep;
 
 public class MainActivity extends Activity {
     static {
-        System.loadLibrary("Tool");
+        System.loadLibrary("Bayo");
     }
 
     //Thanks to @P0K0 on youtube!;
