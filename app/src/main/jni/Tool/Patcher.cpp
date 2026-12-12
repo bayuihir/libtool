@@ -172,6 +172,8 @@ std::vector<uint8_t> Patcher::patch()
     std::vector<uint8_t> originalBytes((uint8_t *)target, (uint8_t *)target + bytes.size());
     for (auto b : originalBytes)
     {
+        (void)b;
+        (void)b;
         LOGD("%02X", b);
     }
 

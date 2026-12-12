@@ -308,55 +308,63 @@ namespace Tool
     void Tracing(bool &changeToToolsTab)
     {
         static std::atomic<bool> processing = false;
+        static std::atomic<bool> cancelRequested = false;
         static std::atomic<int> progress = 0;
         static std::atomic<int> maxProgress = 0;
         static std::vector<MethodInfo *> tracedMethods;
+        static std::mutex tracedMethodsMutex;
 
         auto &tab = GetFirstTab();
         const bool disabled = processing.load();
         if (disabled)
         {
-            ImGui::BeginDisabled();
-        }
-
-        char label[12]{0};
-        snprintf(label, sizeof(label), "%s", tab.traceState ? "Restore" : "Trace all");
-        if (ImGui::Button(label))
-        {
-            if (!tab.traceState)
+            if (ImGui::Button("Stop All"))
             {
-                ImGui::OpenPopup("TracingConfirmPopup");
-            }
-            else
-            {
+                cancelRequested.store(true);
                 tab.traceState = false;
-                auto methods = tracedMethods;
-                processing.store(true);
-                maxProgress.store(static_cast<int>(methods.size()));
-                progress.store(0);
-                std::thread(
-                    [methods = std::move(methods)]() mutable
-                    {
-                        LOGD("Restoring all methods...");
-                        for (auto method : methods)
-                        {
-                            ToggleHooker(method);
-                            progress.fetch_add(1);
-                        }
-                        LOGD("Restored %zu methods", methods.size());
-                        tracedMethods.clear();
-                        processing.store(false);
-                        maxProgress.store(0);
-                        progress.store(0);
-                        LOGD("Done");
-                    })
-                    .detach();
+                for (auto klass : tab.filteredClasses)
+                    ClassesTab::states[klass] = false;
             }
         }
-
-        if (disabled)
+        else
         {
-            ImGui::EndDisabled();
+            if (ImGui::Button(tab.traceState ? "Restore" : "Trace all"))
+            {
+                if (!tab.traceState)
+                    ImGui::OpenPopup("TracingConfirmPopup");
+                else
+                {
+                    tab.traceState = false;
+                    std::vector<MethodInfo *> methods;
+                    {
+                        std::lock_guard<std::mutex> lock(tracedMethodsMutex);
+                        methods = tracedMethods;
+                    }
+                    cancelRequested.store(false);
+                    processing.store(true);
+                    maxProgress.store(static_cast<int>(methods.size()));
+                    progress.store(0);
+                    std::thread(
+                        [methods = std::move(methods)]() mutable
+                        {
+                            LOGD("Restoring all methods...");
+                            for (auto method : methods)
+                            {
+                                ToggleHooker(method, 0);
+                                progress.fetch_add(1);
+                            }
+                            {
+                                std::lock_guard<std::mutex> lock(tracedMethodsMutex);
+                                tracedMethods.clear();
+                            }
+                            processing.store(false);
+                            maxProgress.store(0);
+                            progress.store(0);
+                            LOGD("Done");
+                        })
+                        .detach();
+                }
+            }
         }
 
         if (ImGui::BeginPopup("TracingConfirmPopup"))
@@ -373,6 +381,7 @@ namespace Tool
                 }
 
                 processing.store(true);
+                cancelRequested.store(false);
                 maxProgress.store(0);
                 progress.store(0);
                 std::thread(
@@ -395,8 +404,12 @@ namespace Tool
                         std::vector<MethodInfo *> methods;
                         for (auto klass : filteredClasses)
                         {
+                            if (cancelRequested.load())
+                                break;
                             for (auto &[method, paramsInfo] : methodMap[klass])
                             {
+                                if (cancelRequested.load())
+                                    break;
                                 if (!method->methodPointer && !Il2cpp::GetIsMethodInflated(method))
                                     continue;
 
@@ -407,9 +420,24 @@ namespace Tool
                                 progress.fetch_add(1);
                             }
                         }
-                        tracedMethods = std::move(methods);
-                        LOGD("Traced %zu methods", tracedMethods.size());
+                        const bool cancelled = cancelRequested.load();
+                        if (cancelled)
+                        {
+                            for (auto method : methods)
+                            {
+                                ToggleHooker(method, 0);
+                                progress.fetch_add(1);
+                            }
+                        }
+                        else
+                        {
+                            std::lock_guard<std::mutex> lock(tracedMethodsMutex);
+                            tracedMethods = std::move(methods);
+                        }
+                        LOGD("%s %zu methods", cancelled ? "Stopped and restored" : "Traced",
+                             cancelled ? methods.size() : tracedMethods.size());
                         processing.store(false);
+                        cancelRequested.store(false);
                         maxProgress.store(0);
                         progress.store(0);
                         LOGD("Done");

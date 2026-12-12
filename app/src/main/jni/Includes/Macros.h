@@ -7,6 +7,8 @@
     {                                                                                                                  \
         void *old = methodInfo->methodPointer;                                                                         \
         void *n = methodInfo->replace(to);                                                                             \
+        (void)old;                                                                                                     \
+        (void)old;                                                                                                     \
         LOGD(OBFUSCATE("%s::%s (%p -> %p) HOOKED"), methodInfo->getClass()->getFullName().c_str(),                     \
              methodInfo->getName(), old, n);                                                                           \
         return n;                                                                                                      \

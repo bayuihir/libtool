@@ -1392,7 +1392,6 @@ namespace Il2cpp
         virtual void on_enter(Gum::InvocationContext *context)
         {
             auto data = (TracerData *)context->get_listener_function_data_ptr();
-            auto m = data->m;
             if (!data->skip)
             {
                 auto now = std::chrono::system_clock::now();
@@ -1410,7 +1409,7 @@ namespace Il2cpp
 
                 auto indent = repeatString("│ ", depth++);
                 LOGD("%" PRIu64 " %s%s%s::%s", static_cast<uint64_t>((uintptr_t)data->m->methodPointer - il2cpp_base), indent.c_str(), "┌─",
-                     m->getClass()->getFullName().c_str(), m->getName());
+                     data->m->getClass()->getFullName().c_str(), data->m->getName());
             }
         }
 

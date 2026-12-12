@@ -21,6 +21,7 @@
 #include <utility>
 #include <unordered_map>
 #include <chrono>
+#include <array>
 
 extern "C"
 {
@@ -2208,15 +2209,16 @@ void ClassesTab::ClassViewer(Il2CppClass *klass)
                             [this](Il2CppObject *object) { setJsonObject(object); });
         ImGui::EndPopup();
     }
-    ImGui::PopID();
     ImGui::Separator();
 
     int j = 0;
     for (auto &[method, paramsInfo] : methodMap[klass])
     {
-        ImGui::PushID(method + j++);
+        ImGui::PushID(method);
+        ImGui::PushID(j++);
         MethodViewer(klass, method, paramsInfo);
         ImGui::Separator();
+        ImGui::PopID();
         ImGui::PopID();
     }
 }
@@ -2428,6 +2430,7 @@ void ClassesTab::Draw(int index, bool closeable)
                         ImGui::PushID(i);
                         // TODO: Rename Dump (DumpPopup and other related functions used) to Inspect
                         ClassViewer(klass);
+                        ImGui::PopID();
                     }
                     if (pushedColor)
                     {
@@ -2635,6 +2638,16 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
     static const char *inspectorCategories[] = {"Bool", "Integer", "Float", "String", "Null", "Enum",
                                                  "Object / Array", "Other"};
     static int inspectorFilter = 0;
+    static std::unordered_map<std::string, std::array<char, 256>> inspectorEditBuffers;
+    auto editBufferFor = [](Il2CppObject *object, const std::string &key,
+                            const std::string &initial) -> std::array<char, 256> &
+    {
+        const std::string id = std::to_string(reinterpret_cast<uintptr_t>(object)) + ":" + key;
+        auto [it, inserted] = inspectorEditBuffers.try_emplace(id);
+        if (inserted)
+            snprintf(it->second.data(), it->second.size(), "%s", initial.c_str());
+        return it->second;
+    };
     const nlohmann::ordered_json &current = getJsonObject(rootObj);
     int categoryCounts[8]{};
     for (auto &[entryKey, entryValue] : current.items())
@@ -2706,6 +2719,8 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
                 ImGui::TableSetColumnIndex(0);
                 ImGui::TextUnformatted(fieldName.c_str());
                 ImGui::TableSetColumnIndex(1);
+                ImGui::PushID(rootObj);
+                ImGui::PushID(key.c_str());
             // int count = 0;
             if (value.is_object() || value.is_array())
             {
@@ -2723,6 +2738,8 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
                         paths.push_back(key);
                         // LOGD("%s", object->dump(paths).dump().c_str());
                         dataMap[rootObj].first = rootObj->dump(paths);
+                        ImGui::PopID();
+                        ImGui::PopID();
                         break;
                     }
                     catch (nlohmann::json::exception &e)
@@ -2738,31 +2755,33 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             else if (value.is_string())
             {
                 auto text = value.get<std::string>();
-                ImGui::Text("%s", text.c_str());
-                if (ImGui::IsItemClicked())
+                if (typeName == "String")
                 {
-                    std::istringstream iss(key);
-                    std::string type, val;
-                    iss >> type >> val;
-                    if (strcmp(type.c_str(), "String") == 0)
+                    auto &buffer = editBufferFor(currentObj, key, text);
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::InputText("##InspectorString", buffer.data(), buffer.size(),
+                                         ImGuiInputTextFlags_EnterReturnsTrue))
                     {
-                        Keyboard::Open(
-                            text.c_str(),
-                            [type = std::move(type), val = std::move(val), currentObj](const std::string &value)
-                            {
-                                LOGD("%s", value.c_str());
-                                auto f = currentObj->klass->getField(val.c_str());
-                                auto newStr = Il2cpp::NewString(value.c_str());
-                                if (f && f->getType() && f->getType()->isObject())
-                                    Il2cpp::SetFieldValueObject(currentObj, f, newStr);
-                                doRefresh = true;
-                            });
+                        std::string fieldType, fieldName;
+                        std::istringstream(key) >> fieldType >> fieldName;
+                        auto field = currentObj->klass->getField(fieldName.c_str());
+                        auto newValue = Il2cpp::NewString(buffer.data());
+                        if (field && field->getType() && field->getType()->isObject())
+                            Il2cpp::SetFieldValueObject(currentObj, field, newValue);
+                        inspectorEditBuffers.erase(std::to_string(reinterpret_cast<uintptr_t>(currentObj)) + ":" + key);
+                        doRefresh = true;
                     }
-                    else
+                }
+                else
+                {
+                    ImGui::Text("%s", text.c_str());
+                    if (ImGui::IsItemClicked())
                     {
-                        auto field = currentObj->klass->getField(val.c_str());
-                        auto fieldType = field->getType();
-                        if (fieldType->isEnum())
+                        std::string enumType, fieldName;
+                        std::istringstream(key) >> enumType >> fieldName;
+                        auto field = currentObj->klass->getField(fieldName.c_str());
+                        auto fieldType = field ? field->getType() : nullptr;
+                        if (fieldType && fieldType->isEnum())
                         {
                             poper.Open(
                                 "EnumSelector",
@@ -2779,94 +2798,60 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             }
             else if (value.is_boolean())
             {
-                ImGui::Text("%s", value.get<bool>() ? "True" : "False");
-                if (ImGui::IsItemClicked())
+                bool editedValue = value.get<bool>();
+                if (ImGui::Checkbox("##InspectorBool", &editedValue))
                 {
-                    std::istringstream iss(key);
-                    std::string _, val;
-                    iss >> _ >> val;
-                    poper.Open("BooleanSelector",
-                               [currentObj, val, &paths, rootObj](const std::string &value)
-                               {
-                                   bool b = value == "True";
-                                   // split key by space
-                                   currentObj->setField(val.c_str(), (int)b);
-                                   ensureIfValueType(currentObj, paths, rootObj);
-                                   doRefresh = true;
-                               });
+                    std::string fieldName;
+                    std::istringstream(key) >> typeName >> fieldName;
+                    currentObj->setField(fieldName.c_str(), static_cast<int>(editedValue));
+                    ensureIfValueType(currentObj, paths, rootObj);
+                    doRefresh = true;
                 }
             }
             else if (value.is_number_float())
             {
-                ImGui::Text("%f", value.get<float>());
-
-                if (ImGui::IsItemClicked())
+                char initial[64];
+                snprintf(initial, sizeof(initial), "%g", value.get<double>());
+                auto &buffer = editBufferFor(currentObj, key, initial);
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::InputText("##InspectorFloat", buffer.data(), buffer.size(),
+                                     ImGuiInputTextFlags_EnterReturnsTrue))
                 {
-                    std::istringstream iss(key);
-                    std::string type, val;
-                    iss >> type >> val;
-                    Keyboard::Open(std::to_string(value.get<float>()).c_str(),
-                                   [type, currentObj, val, &paths, rootObj](const std::string &text)
-                                   {
-                                       if (strcmp(type.c_str(), "Single") == 0)
-                                       {
-                                           float value = std::stof(text);
-                                           currentObj->setField(val.c_str(), value);
-                                       }
-                                       else if (strcmp(type.c_str(), "Double") == 0)
-                                       {
-                                           double value = std::stod(text);
-                                           currentObj->setField(val.c_str(), value);
-                                       }
-                                       ensureIfValueType(currentObj, paths, rootObj);
-                                       doRefresh = true;
-                                   });
+                    try
+                    {
+                        std::string fieldType, fieldName;
+                        std::istringstream(key) >> fieldType >> fieldName;
+                        if (fieldType == "Single") currentObj->setField(fieldName.c_str(), std::stof(buffer.data()));
+                        else if (fieldType == "Double") currentObj->setField(fieldName.c_str(), std::stod(buffer.data()));
+                        ensureIfValueType(currentObj, paths, rootObj);
+                        doRefresh = true;
+                        inspectorEditBuffers.erase(std::to_string(reinterpret_cast<uintptr_t>(currentObj)) + ":" + key);
+                    }
+                    catch (const std::exception &e) { LOGE("Inspector float edit failed: %s", e.what()); }
                 }
             }
             else if (value.is_number())
             {
-                ImGui::Text("%d", value.get<int>());
-                if (ImGui::IsItemClicked())
+                auto &buffer = editBufferFor(currentObj, key, value.dump());
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::InputText("##InspectorInteger", buffer.data(), buffer.size(),
+                                     ImGuiInputTextFlags_EnterReturnsTrue))
                 {
-                    std::istringstream iss(key);
-                    std::string type, val;
-                    iss >> type >> val;
-                    Keyboard::Open(std::to_string(value.get<int>()).c_str(),
-                                   [type, currentObj, val, &paths, rootObj](const std::string &text)
-                                   {
-                                       if (strcmp(type.c_str(), "Int16") == 0)
-                                       {
-                                           int16_t value = std::stoi(text);
-                                           currentObj->setField(val.c_str(), value);
-                                       }
-                                       else if (strcmp(type.c_str(), "UInt16") == 0)
-                                       {
-                                           uint16_t value = std::stoi(text);
-                                           currentObj->setField(val.c_str(), value);
-                                       }
-                                       else if (strcmp(type.c_str(), "Int32") == 0)
-                                       {
-                                           int32_t value = std::stoi(text);
-                                           currentObj->setField(val.c_str(), value);
-                                       }
-                                       else if (strcmp(type.c_str(), "UInt32") == 0)
-                                       {
-                                           uint32_t value = std::stoul(text);
-                                           currentObj->setField(val.c_str(), value);
-                                       }
-                                       else if (strcmp(type.c_str(), "Int64") == 0)
-                                       {
-                                           int64_t value = std::stoll(text);
-                                           currentObj->setField(val.c_str(), value);
-                                       }
-                                       else if (strcmp(type.c_str(), "UInt64") == 0)
-                                       {
-                                           uint64_t value = std::stoull(text);
-                                           currentObj->setField(val.c_str(), value);
-                                       }
-                                       ensureIfValueType(currentObj, paths, rootObj);
-                                       doRefresh = true;
-                                   });
+                    try
+                    {
+                        std::string fieldType, fieldName;
+                        std::istringstream(key) >> fieldType >> fieldName;
+                        if (fieldType == "Int16") currentObj->setField(fieldName.c_str(), static_cast<int16_t>(std::stoll(buffer.data())));
+                        else if (fieldType == "UInt16") currentObj->setField(fieldName.c_str(), static_cast<uint16_t>(std::stoull(buffer.data())));
+                        else if (fieldType == "Int32") currentObj->setField(fieldName.c_str(), static_cast<int32_t>(std::stoll(buffer.data())));
+                        else if (fieldType == "UInt32") currentObj->setField(fieldName.c_str(), static_cast<uint32_t>(std::stoull(buffer.data())));
+                        else if (fieldType == "Int64") currentObj->setField(fieldName.c_str(), static_cast<int64_t>(std::stoll(buffer.data())));
+                        else if (fieldType == "UInt64") currentObj->setField(fieldName.c_str(), static_cast<uint64_t>(std::stoull(buffer.data())));
+                        ensureIfValueType(currentObj, paths, rootObj);
+                        doRefresh = true;
+                        inspectorEditBuffers.erase(std::to_string(reinterpret_cast<uintptr_t>(currentObj)) + ":" + key);
+                    }
+                    catch (const std::exception &e) { LOGE("Inspector integer edit failed: %s", e.what()); }
                 }
             }
             else
@@ -2875,6 +2860,8 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             }
                 ImGui::TableSetColumnIndex(2);
                 ImGui::TextUnformatted(typeName.c_str());
+                ImGui::PopID();
+                ImGui::PopID();
             }
         }
 
@@ -2913,9 +2900,11 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
                 int j = 0;
                 for (auto &[method, paramsInfo] : methods)
                 {
-                    ImGui::PushID(method + j++);
+                    ImGui::PushID(method);
+                    ImGui::PushID(j++);
                     MethodViewer(currentObj->klass, method, paramsInfo, currentObj, true);
                     ImGui::Separator();
+                    ImGui::PopID();
                     ImGui::PopID();
                 }
             }

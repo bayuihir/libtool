@@ -80,6 +80,65 @@ const char *Translate(const char *english, const char *indonesian, const char *v
 
 ImGuiStyle initialStyle;
 
+static void DrawFloatingMenuIcon(const ImVec2 &displaySize)
+{
+    static ImVec2 iconPos(-1.0f, -1.0f);
+    static ImVec2 pressPos(0.0f, 0.0f);
+    static ImVec2 pressIconPos(0.0f, 0.0f);
+    static bool dragged = false;
+    constexpr float iconSize = 64.0f;
+    if (iconPos.x < 0.0f || iconPos.y < 0.0f)
+        iconPos = ImVec2(12.0f, std::max(12.0f, (displaySize.y - iconSize) * 0.45f));
+
+    iconPos.x = std::clamp(iconPos.x, 0.0f, std::max(0.0f, displaySize.x - iconSize));
+    iconPos.y = std::clamp(iconPos.y, 0.0f, std::max(0.0f, displaySize.y - iconSize));
+    ImGui::SetNextWindowPos(iconPos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(iconSize, iconSize), ImGuiCond_Always);
+    if (ImGui::Begin("##FloatingMenuIcon", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav))
+    {
+        const ImVec2 buttonMin = ImGui::GetCursorScreenPos();
+        const ImVec2 center(buttonMin.x + iconSize * 0.5f, buttonMin.y + iconSize * 0.5f);
+        const bool clicked = ImGui::InvisibleButton("##Toggle", ImVec2(iconSize, iconSize));
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        if (ImGui::IsItemActivated())
+        {
+            pressPos = mouse;
+            pressIconPos = iconPos;
+            dragged = false;
+        }
+        if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        {
+            const ImVec2 delta(mouse.x - pressPos.x, mouse.y - pressPos.y);
+            if (delta.x * delta.x + delta.y * delta.y > 64.0f)
+                dragged = true;
+            if (dragged)
+                iconPos = ImVec2(pressIconPos.x + delta.x, pressIconPos.y + delta.y);
+        }
+        if (clicked)
+        {
+            if (!dragged)
+                menuVisible = !menuVisible;
+            else
+                iconPos = ImVec2(std::clamp(iconPos.x, 0.0f, std::max(0.0f, displaySize.x - iconSize)),
+                                 std::clamp(iconPos.y, 0.0f, std::max(0.0f, displaySize.y - iconSize)));
+            dragged = false;
+        }
+
+        auto *drawList = ImGui::GetWindowDrawList();
+        const ImU32 fill = ImGui::GetColorU32(ImGuiCol_Button);
+        drawList->AddCircleFilled(center, iconSize * 0.46f, fill, 40);
+        drawList->AddCircle(center, iconSize * 0.46f, ImGui::GetColorU32(ImGuiCol_Border), 40, 2.0f);
+        const char *label = "LIB";
+        const ImVec2 textSize = ImGui::CalcTextSize(label);
+        drawList->AddText(ImVec2(center.x - textSize.x * 0.5f, center.y - textSize.y * 0.5f),
+                          ImGui::GetColorU32(ImGuiCol_Text), label);
+    }
+    ImGui::End();
+}
+
 void ApplyTheme(int theme)
 {
     ImGuiStyle &style = ImGui::GetStyle();
@@ -193,16 +252,7 @@ void draw_thread()
     }
     if (!menuVisible)
     {
-        ImGui::SetNextWindowPos(ImVec2(12.0f, displaySize.y * 0.45f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(64.0f, 64.0f), ImGuiCond_Always);
-        if (ImGui::Begin("##FloatingMenuIcon", nullptr,
-                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground))
-        {
-            if (ImGui::Button("LIB", ImVec2(56.0f, 56.0f)))
-                menuVisible = true;
-        }
-        ImGui::End();
+        DrawFloatingMenuIcon(displaySize);
         return;
     }
     collapsed = !ImGui::Begin(title, nullptr, (fullScreen ? ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove : 0));
@@ -224,8 +274,6 @@ void draw_thread()
 #endif
     Keyboard::Update();
     static bool changeToToolsTab = false;
-    if (ImGui::Button("Hide menu")) menuVisible = false;
-    ImGui::SameLine();
     if (ImGui::BeginTabBar("mainTabber"))
     {
         if (ImGui::BeginTabItem(Translate("Tools", "Alat", "Công cụ"), nullptr,
@@ -315,14 +363,33 @@ void draw_thread()
                     }
                 ImGui::EndCombo();
             }
-            if (ImGui::ColorEdit4("Accent color", &accentColor.x, ImGuiColorEditFlags_NoInputs))
+            static ImVec4 pendingAccentColor = accentColor;
+            if (ImGui::ColorButton("Accent color", accentColor, ImGuiColorEditFlags_NoTooltip,
+                                   ImVec2(42.0f, ImGui::GetFrameHeight())))
             {
-                ApplyTheme(selectedTheme);
-                initialStyle = ImGui::GetStyle();
+                pendingAccentColor = accentColor;
+                ImGui::OpenPopup("AccentColorPicker");
             }
-            if (ImGui::IsItemDeactivatedAfterEdit())
+            ImGui::SameLine();
+            ImGui::TextUnformatted("Accent color");
+            if (ImGui::BeginPopup("AccentColorPicker"))
             {
-                for (int i = 0; i < 4; ++i) ConfigSet(("accent" + std::to_string(i)).c_str(), (&accentColor.x)[i]);
+                ImGui::ColorPicker4("##AccentPicker", &pendingAccentColor.x,
+                                    ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_DisplayHSV |
+                                        ImGuiColorEditFlags_DisplayHex);
+                if (ImGui::Button("Apply"))
+                {
+                    accentColor = pendingAccentColor;
+                    ApplyTheme(selectedTheme);
+                    initialStyle = ImGui::GetStyle();
+                    for (int i = 0; i < 4; ++i)
+                        ConfigSet(("accent" + std::to_string(i)).c_str(), (&accentColor.x)[i]);
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel"))
+                    ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
             }
             auto themePreview = themeNames[std::clamp(selectedTheme, 0, static_cast<int>(themeNames.size()) - 1)];
             if (ImGui::BeginCombo("Theme", themePreview))
@@ -431,7 +498,6 @@ void draw_thread()
                 openBrandUrl("https://www.youtube.com/@BayooMods");
             if (ImGui::Button("BAYOOMODS Group", ImVec2(-1, 0)))
                 openBrandUrl("https://t.me/+69SZPgwFMKAyNTM1");
-            if (ImGui::Button("Floating icon", ImVec2(-1, 0))) menuVisible = false;
             ImGui::Separator();
             ImGui::EndChild();
             ImGui::EndTabItem();
@@ -467,6 +533,7 @@ void draw_thread()
 #endif
     ImGui::End();
     Tool::DrawNotifications();
+    DrawFloatingMenuIcon(displaySize);
 }
 
 static nlohmann::ordered_json gConf;
