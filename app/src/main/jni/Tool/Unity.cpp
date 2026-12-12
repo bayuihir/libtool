@@ -1,8 +1,11 @@
 #include "Unity.h"
 #include "Il2cpp/Il2cpp.h"
 #include "Includes/Macros.h"
+#include "Includes/Logger.h"
 #include "Includes/obfuscate.h"
 #include "imgui/imgui.h"
+#include <mutex>
+#include <vector>
 
 // this function hook will prevent touch pass through the ImGui window
 int (*o_get_touchCount)();
@@ -11,6 +14,8 @@ bool (*oInput_GetMouseButton)(int n);
 bool Input_GetMouseButton(int n);
 
 static Il2CppClass *Input;
+static std::mutex mainThreadQueueMutex;
+static std::vector<std::function<void()>> mainThreadQueue;
 
 extern bool collapsed;
 extern bool fullScreen;
@@ -29,6 +34,16 @@ int get_touchCount()
     ImGuiIO &io = ImGui::GetIO();
 
     auto count = o_get_touchCount();
+    std::vector<std::function<void()>> pending;
+    {
+        std::lock_guard<std::mutex> lock(mainThreadQueueMutex);
+        pending.swap(mainThreadQueue);
+    }
+    for (auto &callback : pending)
+    {
+        try { callback(); }
+        catch (...) { LOGE("Main thread callback failed"); }
+    }
     if (count > 0)
     {
         // auto mousePresent = Input->invoke_static_method<bool>("get_mousePresent");
@@ -73,6 +88,12 @@ int get_touchCount()
 
 namespace Unity
 {
+    void ScheduleOnMainThread(std::function<void()> callback)
+    {
+        std::lock_guard<std::mutex> lock(mainThreadQueueMutex);
+        mainThreadQueue.emplace_back(std::move(callback));
+    }
+
     static Il2CppImage *g_Image; // REPLACE_* macro depends on g_Image
     void HookInput()
     {

@@ -169,15 +169,17 @@ std::vector<uint8_t> Patcher::patch()
     }
 
     auto rawBytes = bytes.data();
-    auto protect = KittyMemory::ProtectAddr(target, bytes.size(), PROT_READ | PROT_WRITE | PROT_EXEC);
-    LOGINT(protect);
-
     std::vector<uint8_t> originalBytes((uint8_t *)target, (uint8_t *)target + bytes.size());
     for (auto b : originalBytes)
     {
         LOGD("%02X", b);
     }
 
-    memcpy(target, (void *)rawBytes, bytes.size());
+    auto writeResult = KittyMemory::memWrite(target, rawBytes, bytes.size());
+    if (writeResult != KittyMemory::SUCCESS)
+    {
+        LOGE("Failed to write patch bytes (%d)", static_cast<int>(writeResult));
+        return {};
+    }
     return originalBytes;
 }

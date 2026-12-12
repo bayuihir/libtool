@@ -2,8 +2,10 @@
 #include "Il2cpp/Il2cpp.h"
 #include "Tool/Keyboard.h"
 #include "Tool/Patcher.h"
+#include "Tool/Unity.h"
 #include "Tool/Tool.h"
 #include "Tool/Util.h"
+#include "KittyMemory/KittyMemory.h"
 #include "Includes/Utils.h"
 #include "imgui/imgui.h"
 #include <frida-gum.h>
@@ -17,6 +19,8 @@
 #include <unordered_map>
 #include <sstream>
 #include <utility>
+#include <unordered_map>
+#include <chrono>
 
 extern "C"
 {
@@ -37,6 +41,45 @@ extern std::vector<Il2CppImage *> g_Images;
 extern Il2CppImage *g_Image;
 
 constexpr int MAX_CLASSES = 500;
+static std::unordered_map<MethodInfo *, void *> redirectOriginals;
+static std::unordered_map<MethodInfo *, MethodInfo *> redirectTargets;
+static std::unordered_map<MethodInfo *, Il2CppClass *> redirectClassSelection;
+static std::unordered_map<MethodInfo *, std::string> patchValues;
+static std::unordered_map<MethodInfo *, bool> manualPatchInput;
+static char redirectFilter[256]{};
+
+static bool IsCompatibleRedirect(MethodInfo *source, MethodInfo *target)
+{
+    if (!source || !target || source == target || !source->methodPointer || !target->methodPointer ||
+        !source->getReturnType() || !target->getReturnType())
+        return false;
+    auto sourceParams = source->getParamsInfo();
+    auto targetParams = target->getParamsInfo();
+    if (sourceParams.size() != targetParams.size() ||
+        std::strcmp(source->getReturnType()->getName(), target->getReturnType()->getName()) != 0 ||
+        Il2cpp::GetIsMethodStatic(source) != Il2cpp::GetIsMethodStatic(target))
+        return false;
+    for (size_t i = 0; i < sourceParams.size(); ++i)
+        if (std::strcmp(sourceParams[i].second->getName(), targetParams[i].second->getName()) != 0)
+            return false;
+    return true;
+}
+
+static std::string RedirectMethodLabel(MethodInfo *method)
+{
+    std::string label = method->getReturnType()->getName();
+    label += " ";
+    label += method->getName();
+    label += "(";
+    auto params = method->getParamsInfo();
+    for (size_t i = 0; i < params.size(); ++i)
+    {
+        if (i) label += ", ";
+        label += params[i].second->getName();
+    }
+    label += ")";
+    return label;
+}
 
 int maxLine{5};
 std::unordered_map<void *, HookerData> hookerMap;
@@ -536,13 +579,17 @@ void ClassesTab::ImGuiObjectSelector(int id, Il2CppClass *klass, const char *pre
                     if (ImGui::Button("New"))
                     {
                         auto newObject = klass->New();
-                        newObjectMap[klass].push_back(newObject);
-                        if (Il2cpp::GetClassType(klass)->isValueType())
+                        if (!newObject)
                         {
-                            // Il2cpp::GC::KeepAlive(newObject);
-                            newObject = (Il2CppObject *)Il2cpp::GetUnboxedValue(newObject);
+                            Tool::AddNotification("Create object", "The class could not be instantiated.", false);
                         }
-                        onSelect(newObject);
+                        else
+                        {
+                            newObjectMap[klass].push_back(newObject);
+                            if (Il2cpp::GetClassType(klass)->isValueType())
+                                newObject = (Il2CppObject *)Il2cpp::GetUnboxedValue(newObject);
+                            onSelect(newObject);
+                        }
                     }
                 }
             }
@@ -587,7 +634,6 @@ void ClassesTab::ImGuiObjectSelector(int id, Il2CppClass *klass, const char *pre
 void ClassesTab::CallerView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
                             Il2CppObject *thiz)
 {
-    static ImGuiIO &io = ImGui::GetIO();
     bool methodIsStatic = Il2cpp::GetIsMethodStatic(method);
     auto &params = paramMap[method];
     if (!methodIsStatic && !thiz)
@@ -690,7 +736,7 @@ void ClassesTab::CallerView(Il2CppClass *klass, MethodInfo *method, const Method
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(30, 200, 25, 128));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(30, 200, 25, 255));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(30, 200, 25, 255));
-    if (ImGui::Button("Call", ImVec2(io.DisplaySize.x / 2, 0)))
+    auto invokeCall = [this, method, paramsInfo, thiz, methodIsStatic]()
     {
         auto paramsInfo = method->getParamsInfo();
         auto params = paramMap[method];
@@ -875,7 +921,13 @@ void ClassesTab::CallerView(Il2CppClass *klass, MethodInfo *method, const Method
         }
         if (arrayParams)
             delete[] arrayParams;
-    }
+    };
+    const float callButtonWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    if (ImGui::Button("Call", ImVec2(callButtonWidth, 0.0f)))
+        invokeCall();
+    ImGui::SameLine();
+    if (ImGui::Button("Call in Main Thread", ImVec2(callButtonWidth, 0.0f)))
+        Unity::ScheduleOnMainThread(invokeCall);
     ImGui::PopStyleColor(3);
     if (!callResults.at(method).empty())
     {
@@ -916,58 +968,183 @@ bool ClassesTab::isMethodHooked(MethodInfo *method)
 void ClassesTab::PatcherView(Il2CppClass *klass, MethodInfo *method, const MethodParamList &paramsInfo,
                              Il2CppObject *thiz)
 {
-    {
-        if (isMethodHooked(method))
-        {
-            ImGui::TextColored(ImVec4(1, 0, 0, 1), "Can't patch while hooked!");
-            return;
-        }
-    }
-
+    bool redirectActive = redirectOriginals.count(method) != 0;
     auto &o = oMap[method];
     auto type = method->getReturnType();
-    if (strcmp(type->getName(), "System.Int16") == 0 || strcmp(type->getName(), "System.Int32") == 0 ||
-        strcmp(type->getName(), "System.Int64") == 0 || strcmp(type->getName(), "System.UInt16") == 0 ||
-        strcmp(type->getName(), "System.UInt32") == 0 || strcmp(type->getName(), "System.UInt64") == 0 ||
-        strcmp(type->getName(), "System.Single") == 0 || strcmp(type->getName(), "System.Boolean") == 0 ||
-        strcmp(type->getName(), "System.String") == 0 || type->isEnum())
+    const bool boolReturn = std::strcmp(type->getName(), "System.Boolean") == 0;
+    const bool hookActive = isMethodHooked(method);
+    const bool patchAllowed = !redirectActive && !hookActive && method->methodPointer;
+    const bool redirectAllowed = redirectActive || (!hookActive && method->methodPointer && o.bytes.empty());
+    const float actionWidth = std::min(520.0f, ImGui::GetContentRegionAvail().x * 0.72f);
+    ImGui::Checkbox("Manual Input", &manualPatchInput[method]);
+
+    ImGui::BeginDisabled(!patchAllowed);
+    if (boolReturn)
     {
-        if (ImGui::Button("Patch return value"))
+        ImGui::TextUnformatted("Boolean Patch");
+        auto &patchValue = patchValues[method];
+        if (manualPatchInput[method])
         {
-            ImGui::OpenPopup("HookReturnValuePopup");
-        }
-        if (!o.text.empty())
-        {
-            ImGui::SameLine();
-            ImGui::Text("-> %s", o.text.c_str());
-        }
-    }
-    else if (strcmp(type->getName(), "System.Void") == 0)
-    {
-        if (o.bytes.empty())
-        {
-            if (ImGui::Button("NOP"))
-            {
-                Patcher p{method};
-                p.ret();
-                o.bytes = p.patch();
-            }
+            if (ImGui::Button(patchValue.empty() ? "Select value" : patchValue.c_str(),
+                              ImVec2(ImGui::GetContentRegionAvail().x, 0)))
+                Keyboard::Open(patchValue.c_str(), [&patchValue](const std::string &input) { patchValue = input; });
         }
         else
         {
-            if (ImGui::Button("Restore"))
+            const char *preview = patchValue.empty() ? " " : patchValue.c_str();
+            if (ImGui::BeginCombo("##BooleanPatch", preview))
             {
-                memcpy(method->methodPointer, o.bytes.data(), o.bytes.size());
+                for (const char *value : {"True", "False"})
+                    if (ImGui::Selectable(value, patchValue == value))
+                        patchValue = value;
+                ImGui::EndCombo();
+            }
+        }
+        const bool alreadyPatched = !o.bytes.empty();
+        ImGui::BeginDisabled(!alreadyPatched && patchValue != "True" && patchValue != "False");
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - actionWidth) * 0.5f);
+        if (ImGui::Button(alreadyPatched ? "Restore" : "Patch", ImVec2(actionWidth, 0)))
+        {
+            if (alreadyPatched)
+            {
+                if (KittyMemory::memWrite(method->methodPointer, o.bytes.data(), o.bytes.size()) == KittyMemory::SUCCESS)
+                {
+                    o.bytes.clear();
+                    o.text.clear();
+                    patchValue.clear();
+                }
+            }
+            else
+            {
+                Patcher patcher{method};
+                patcher.movBool(patchValue == "True");
+                patcher.ret();
+                o.bytes = patcher.patch();
+                if (!o.bytes.empty()) o.text = patchValue;
+            }
+        }
+        ImGui::EndDisabled();
+    }
+    else if (std::strcmp(type->getName(), "System.Void") == 0)
+    {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - actionWidth) * 0.5f);
+        if (ImGui::Button(o.bytes.empty() ? "Patch" : "Restore", ImVec2(actionWidth, 0)))
+        {
+            if (o.bytes.empty())
+            {
+                Patcher patcher{method};
+                patcher.ret();
+                o.bytes = patcher.patch();
+            }
+            else if (KittyMemory::memWrite(method->methodPointer, o.bytes.data(), o.bytes.size()) == KittyMemory::SUCCESS)
+            {
                 o.bytes.clear();
                 o.text.clear();
             }
         }
     }
-    else
+    else if (type->isPrimitive() || type->isEnum() || std::strcmp(type->getName(), "System.String") == 0)
     {
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 50, 50, 255));
-        ImGui::Text("Not supported!");
-        ImGui::PopStyleColor();
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - actionWidth) * 0.5f);
+        if (ImGui::Button(o.bytes.empty() ? "Patch" : "Restore", ImVec2(actionWidth, 0)))
+        {
+            if (!o.bytes.empty())
+            {
+                if (KittyMemory::memWrite(method->methodPointer, o.bytes.data(), o.bytes.size()) == KittyMemory::SUCCESS)
+                {
+                    o.bytes.clear();
+                    o.text.clear();
+                }
+            }
+            else ImGui::OpenPopup("HookReturnValuePopup");
+        }
+    }
+    else ImGui::TextDisabled("Patching this return type is not supported.");
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!redirectAllowed);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - actionWidth) * 0.5f);
+    if (ImGui::Button("Redirect", ImVec2(actionWidth, 0)))
+    {
+        if (!redirectClassSelection.count(method))
+            redirectClassSelection[method] = klass;
+        ImGui::OpenPopup("RedirectMethodPopup");
+    }
+    ImGui::EndDisabled();
+    if (redirectActive && redirectTargets.count(method))
+        ImGui::TextDisabled("Redirect ON: %s", RedirectMethodLabel(redirectTargets[method]).c_str());
+    if (ImGui::BeginPopup("RedirectMethodPopup", ImGuiWindowFlags_HorizontalScrollbar))
+    {
+        redirectActive = redirectOriginals.count(method) != 0;
+        if (redirectActive)
+        {
+            ImGui::TextUnformatted("Redirect is active");
+            if (ImGui::Button("Restore Redirect", ImVec2(-1, 0)))
+            {
+                if (DobbyDestroy(method->methodPointer) == 0)
+                {
+                    redirectOriginals.erase(method);
+                    redirectTargets.erase(method);
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::Separator();
+        }
+
+        auto &selectedClass = redirectClassSelection[method];
+        auto *sourceImage = klass ? klass->getImage() : nullptr;
+        if (!selectedClass || selectedClass->getImage() != sourceImage)
+            selectedClass = klass;
+        if (ImGui::BeginCombo("##RedirectClass", selectedClass ? selectedClass->getName() : "Class"))
+        {
+            if (sourceImage)
+                for (auto candidate : sourceImage->getClasses())
+                    if (ImGui::Selectable(candidate->getName(), candidate == selectedClass))
+                    {
+                        selectedClass = candidate;
+                        redirectFilter[0] = '\0';
+                    }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted("Class");
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("Filter").x -
+                                ImGui::GetStyle().ItemSpacing.x);
+        ImGui::InputText("##RedirectFilter", redirectFilter, sizeof(redirectFilter));
+        ImGui::SameLine();
+        ImGui::TextUnformatted("Filter");
+
+        ImGui::BeginChild("RedirectMethodList", ImVec2(0, 340), true,
+                          ImGuiWindowFlags_HorizontalScrollbar);
+        if (selectedClass)
+        {
+            for (auto candidate : selectedClass->getMethods())
+            {
+                const auto label = RedirectMethodLabel(candidate);
+                if (redirectFilter[0] && label.find(redirectFilter) == std::string::npos)
+                    continue;
+                if (ImGui::Selectable(label.c_str()))
+                {
+                    if (!IsCompatibleRedirect(method, candidate))
+                    {
+                        Tool::AddNotification("Redirect", "Target method signature is incompatible.", false);
+                    }
+                    else if (!redirectOriginals.count(method))
+                    {
+                        void *original = nullptr;
+                        if (DobbyHook(method->methodPointer, candidate->methodPointer, &original) == 0)
+                        {
+                            redirectOriginals[method] = original;
+                            redirectTargets[method] = candidate;
+                            ImGui::CloseCurrentPopup();
+                        }
+                        else Tool::AddNotification("Redirect", "Could not activate redirect.", false);
+                    }
+                }
+            }
+        }
+        ImGui::EndChild();
+        ImGui::EndPopup();
     }
     if (ImGui::BeginPopup("HookReturnValuePopup"))
     {
@@ -986,9 +1163,12 @@ void ClassesTab::PatcherView(Il2CppClass *klass, MethodInfo *method, const Metho
         {
             if (!o.bytes.empty())
             {
-                memcpy(method->methodPointer, o.bytes.data(), o.bytes.size());
-                o.bytes.clear();
-                o.text.clear();
+                if (KittyMemory::memWrite(method->methodPointer, o.bytes.data(), o.bytes.size()) == KittyMemory::SUCCESS)
+                {
+                    o.bytes.clear();
+                    o.text.clear();
+                }
+                else LOGE("Failed to restore patch for %s", method->getName());
             }
             else
             {
@@ -1527,13 +1707,12 @@ void ClassesTab::AssemblyView(Il2CppClass *klass, MethodInfo *method, const Meth
 
     csh handle;
     cs_err err;
-    bool isThumb = false;
     uint8_t *codePtr = (uint8_t *)method->methodPointer;
 
 #if defined(__aarch64__)
     err = cs_open(CS_ARCH_ARM64, CS_MODE_ARM, &handle);
 #else
-    isThumb = (uintptr_t)codePtr & 1;
+    const bool isThumb = (uintptr_t)codePtr & 1;
     codePtr = (uint8_t *)((uintptr_t)codePtr & ~1);
     err = cs_open(CS_ARCH_ARM, isThumb ? CS_MODE_THUMB : CS_MODE_ARM, &handle);
 #endif
@@ -2061,7 +2240,21 @@ void ClassesTab::Draw(int index, bool closeable)
                                                setOpenedTab ? ImGuiTabItemFlags_SetSelected : 0)))
     {
         setOpenedTab = false;
-        constexpr float controlWidth = 900.0f;
+        constexpr float maxControlWidth = 900.0f;
+        constexpr float optionsButtonWidth = 120.0f;
+        const float availableWidth = ImGui::GetContentRegionAvail().x;
+        const float imageLabelWidth =
+            ImGui::CalcTextSize("Image").x + ImGui::GetStyle().ItemInnerSpacing.x;
+        const float allWidth =
+            ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x +
+            ImGui::CalcTextSize("All").x;
+        const float imageRowWidth =
+            imageLabelWidth + allWidth + ImGui::GetStyle().ItemSpacing.x;
+        const float searchRowWidth =
+            optionsButtonWidth + ImGui::GetStyle().ItemSpacing.x;
+        const float controlWidth =
+            std::max(0.0f, std::min(maxControlWidth,
+                                    availableWidth - std::max(imageRowWidth, searchRowWidth)));
 
         ImGui::BeginDisabled(includeAllImages);
         ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(-1, io.DisplaySize.y / 1.5f));
@@ -2113,11 +2306,10 @@ void ClassesTab::Draw(int index, bool closeable)
                            });
         }
         ImGui::SameLine();
-        if (ImGui::Button("Options", ImVec2(230.0f, 0.0f)))
+        if (ImGui::Button("Options", ImVec2(optionsButtonWidth, 0.0f)))
         {
             ImGui::OpenPopup("FilterOptions");
         }
-
         if (ImGui::BeginPopup("FilterOptions"))
         {
             if (ImGui::Checkbox("Case-Sensitive", &caseSensitive))
@@ -2155,49 +2347,97 @@ void ClassesTab::Draw(int index, bool closeable)
             }
             ImGui::EndPopup();
         }
+        ImGui::Checkbox("Split Layout", &splitLayout);
         ImGui::Separator();
         if (!filteredClasses.empty())
         {
-            ImGui::BeginChild("Child", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
-            for (int i = 0; i < filteredClasses.size(); i++)
+            if (splitLayout)
             {
-                auto klass = filteredClasses[i];
+                if (selectedClass &&
+                    std::find(filteredClasses.begin(), filteredClasses.end(), selectedClass) ==
+                        filteredClasses.end())
+                {
+                    selectedClass = nullptr;
+                }
 
-                bool isValueType = Il2cpp::GetClassType(klass)->isValueType();
-                int pushedColor = 0;
-                if (isValueType)
+                const ImVec2 splitAvailable = ImGui::GetContentRegionAvail();
+                const float splitSpacing = ImGui::GetStyle().ItemSpacing.x;
+                const float listWidth = std::max(1.0f, (splitAvailable.x - splitSpacing) * 0.38f);
+                const float detailWidth = std::max(1.0f, splitAvailable.x - listWidth - splitSpacing);
+                const float panelHeight = std::max(1.0f, splitAvailable.y);
+
+                ImGui::BeginChild("SplitClassList", ImVec2(listWidth, panelHeight), true,
+                                  ImGuiWindowFlags_HorizontalScrollbar);
+                for (auto klass : filteredClasses)
                 {
-                    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(222, 222, 222, 255));
-                    pushedColor++;
+                    if (!klass)
+                        continue;
+                    const bool selected = selectedClass == klass;
+                    if (ImGui::Selectable(klass->getFullName().c_str(), selected))
+                    {
+                        selectedClass = klass;
+                    }
                 }
-                bool collapsingHeader = ImGui::CollapsingHeader(klass->getFullName().c_str());
-                if (filterByMethod && ImGui::IsItemHeld(0.7f))
+                ImGui::EndChild();
+
+                ImGui::SameLine(0.0f, splitSpacing);
+                ImGui::BeginChild("SplitClassDetails", ImVec2(detailWidth, panelHeight), true,
+                                  ImGuiWindowFlags_HorizontalScrollbar);
+                if (selectedClass)
                 {
-                    auto name = Util::extractClassNameFromTypename(klass->getFullName().c_str());
-                    auto &tab = Tool::OpenNewTab();
-                    tab.filter = name;
-                    tab.selectedImage = klass->getImage();
-                    tab.FilterClasses(tab.filter);
+                    ImGui::PushID(selectedClass);
+                    ClassViewer(selectedClass);
+                    ImGui::PopID();
                 }
-                if (collapsingHeader)
+                else
                 {
+                    ImGui::TextDisabled("Select a class to inspect its details.");
+                }
+                ImGui::EndChild();
+            }
+            else
+            {
+                ImGui::BeginChild("Child", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
+                for (int i = 0; i < filteredClasses.size(); i++)
+                {
+                    auto klass = filteredClasses[i];
+
+                    bool isValueType = Il2cpp::GetClassType(klass)->isValueType();
+                    int pushedColor = 0;
+                    if (isValueType)
+                    {
+                        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(222, 222, 222, 255));
+                        pushedColor++;
+                    }
+                    bool collapsingHeader = ImGui::CollapsingHeader(klass->getFullName().c_str());
+                    if (filterByMethod && ImGui::IsItemHeld(0.7f))
+                    {
+                        auto name = Util::extractClassNameFromTypename(klass->getFullName().c_str());
+                        auto &tab = Tool::OpenNewTab();
+                        tab.filter = name;
+                        tab.selectedImage = klass->getImage();
+                        tab.FilterClasses(tab.filter);
+                    }
+                    if (collapsingHeader)
+                    {
+                        if (pushedColor)
+                        {
+                            ImGui::PopStyleColor(pushedColor);
+                            pushedColor = 0;
+                        }
+                        ImGui::PushID(i);
+                        // TODO: Rename Dump (DumpPopup and other related functions used) to Inspect
+                        ClassViewer(klass);
+                    }
                     if (pushedColor)
                     {
                         ImGui::PopStyleColor(pushedColor);
                         pushedColor = 0;
                     }
-                    ImGui::PushID(i);
-                    // TODO: Rename Dump (DumpPopup and other related functions used) to Inspect
-                    ClassViewer(klass);
                 }
-                if (pushedColor)
-                {
-                    ImGui::PopStyleColor(pushedColor);
-                    pushedColor = 0;
-                }
+                ImGui::ScrollWhenDraggingOnVoid();
+                ImGui::EndChild();
             }
-            ImGui::ScrollWhenDraggingOnVoid();
-            ImGui::EndChild();
         }
         ImGui::EndTabItem();
     }
@@ -2290,6 +2530,8 @@ static int GetInspectorCategory(Il2CppObject *object, const std::string &key,
         return 3;
     if (value.is_null())
         return 4;
+    if (value.is_string() && value.get<std::string>().rfind("(null-", 0) == 0)
+        return 4;
     return 7;
 }
 
@@ -2366,9 +2608,18 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(100, 200, 20, 255));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(100, 200, 20, 255));
     static bool doRefresh = false;
+    static bool autoRefresh = true;
+    static auto nextAutoRefresh = std::chrono::steady_clock::now();
+    ImGui::Checkbox("Auto refresh", &autoRefresh);
     if (ImGui::Button("Refresh", ImVec2(ImGui::GetContentRegionAvail().x, 0.0f)))
     {
         doRefresh = true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (autoRefresh && now >= nextAutoRefresh)
+    {
+        doRefresh = true;
+        nextAutoRefresh = now + std::chrono::milliseconds(750);
     }
     if (doRefresh)
     {
@@ -2410,9 +2661,18 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
         ImGui::BeginChild("ChildJson",
                           ImVec2(0, ImGui::GetContentRegionAvail().y - (ImGui::GetFontSize() * 1.8f) * 2.f), 0,
                           ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::BeginTable("InspectorValues", 3,
+                          ImGuiTableFlags_BordersV | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_SizingStretchProp);
+        ImGui::TableSetupColumn("Field / Prop", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableHeadersRow();
 
         if (current.empty())
         {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
             ImGui::Text("Empty");
         }
 
@@ -2423,13 +2683,29 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             char categoryLabel[64];
             snprintf(categoryLabel, sizeof(categoryLabel), "%s (%d)", inspectorCategories[category],
                      categoryCounts[category]);
-            if (!categoryCounts[category] || !ImGui::CollapsingHeader(categoryLabel, ImGuiTreeNodeFlags_DefaultOpen))
+            if (!categoryCounts[category])
                 continue;
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(ImGuiCol_Header));
+            ImGui::TextUnformatted(categoryLabel);
 
             for (auto &[key, value] : current.items())
             {
                 if (GetInspectorCategory(currentObj, key, value) != category)
                     continue;
+                std::istringstream keyParts(key);
+                std::string typeName;
+                std::string fieldName;
+                keyParts >> typeName >> fieldName;
+                if (fieldName.empty())
+                {
+                    fieldName = key;
+                }
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(fieldName.c_str());
+                ImGui::TableSetColumnIndex(1);
             // int count = 0;
             if (value.is_object() || value.is_array())
             {
@@ -2462,7 +2738,7 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             else if (value.is_string())
             {
                 auto text = value.get<std::string>();
-                ImGui::Text("%s = %s", key.c_str(), text.c_str());
+                ImGui::Text("%s", text.c_str());
                 if (ImGui::IsItemClicked())
                 {
                     std::istringstream iss(key);
@@ -2477,8 +2753,8 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
                                 LOGD("%s", value.c_str());
                                 auto f = currentObj->klass->getField(val.c_str());
                                 auto newStr = Il2cpp::NewString(value.c_str());
-                                // Il2cpp::SetFieldValueObject(currentObj, f, newStr);
-                                Il2cpp::SetFieldValue(currentObj, f, newStr);
+                                if (f && f->getType() && f->getType()->isObject())
+                                    Il2cpp::SetFieldValueObject(currentObj, f, newStr);
                                 doRefresh = true;
                             });
                     }
@@ -2503,7 +2779,7 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             }
             else if (value.is_boolean())
             {
-                ImGui::Text("%s = %s", key.c_str(), value.get<bool>() ? "True" : "False");
+                ImGui::Text("%s", value.get<bool>() ? "True" : "False");
                 if (ImGui::IsItemClicked())
                 {
                     std::istringstream iss(key);
@@ -2522,7 +2798,7 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             }
             else if (value.is_number_float())
             {
-                ImGui::Text("%s = %f", key.c_str(), value.get<float>());
+                ImGui::Text("%f", value.get<float>());
 
                 if (ImGui::IsItemClicked())
                 {
@@ -2549,7 +2825,7 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             }
             else if (value.is_number())
             {
-                ImGui::Text("%s = %d", key.c_str(), value.get<int>());
+                ImGui::Text("%d", value.get<int>());
                 if (ImGui::IsItemClicked())
                 {
                     std::istringstream iss(key);
@@ -2595,19 +2871,14 @@ void ClassesTab::ImGuiJson(Il2CppObject *rootObj)
             }
             else
             {
-                ImGui::Text("Unk %s %s", key.c_str(), value.type_name());
+                ImGui::Text("%s", value.type_name());
             }
-            // constexpr ImU32 colors[8] = {
-            //     IM_COL32(255,50,50,255),     IM_COL32(0, 255, 0, 255),   IM_COL32(0, 0, 255, 255),
-            //     IM_COL32(255, 255, 0, 255),   IM_COL32(255, 0, 255, 255), IM_COL32(0, 255, 255, 255),
-            //     IM_COL32(255, 255, 255, 255), IM_COL32(0, 0, 0, 255),
-            // };
-            // ImGui::PushStyleColor(ImGuiCol_Separator, colors[paths.size() % 8]);
-            ImGui::Separator();
-            // ImGui::PopStyleColor();
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextUnformatted(typeName.c_str());
             }
         }
 
+        ImGui::EndTable();
         ImGui::ScrollWhenDraggingOnVoid();
         ImGui::EndChild();
 
@@ -2790,6 +3061,7 @@ void to_json(nlohmann::ordered_json &j, const ClassesTab &p)
     j["filterByMethod"] = p.filterByMethod;
     j["showAllClasses"] = p.showAllClasses;
     j["includeAllImages"] = p.includeAllImages;
+    j["splitLayout"] = p.splitLayout;
     j["caseSensitive"] = p.caseSensitive;
     j["selectedImage"] = p.selectedImage->getName();
 }
@@ -2803,6 +3075,10 @@ void from_json(const nlohmann::ordered_json &j, ClassesTab &p)
     j.at("showAllClasses").get_to(p.showAllClasses);
     j.at("includeAllImages").get_to(p.includeAllImages);
     j.at("caseSensitive").get_to(p.caseSensitive);
+    if (j.contains("splitLayout"))
+    {
+        j.at("splitLayout").get_to(p.splitLayout);
+    }
     std::string selectedImage = j.at("selectedImage").get<std::string>();
     if (selectedImage.ends_with(".dll"))
     {
@@ -2824,4 +3100,5 @@ std::unordered_map<Il2CppClass *, std::vector<Il2CppObject *>> ClassesTab::newOb
 std::unordered_map<Il2CppClass *, std::set<Il2CppObject *>> ClassesTab::savedSet;
 std::unordered_map<MethodInfo *, ClassesTab::OriginalMethodBytes> ClassesTab::oMap;
 std::unordered_map<Il2CppClass *, bool> ClassesTab::states;
+bool ClassesTab::splitLayout = false;
 PopUpSelector ClassesTab::poper;

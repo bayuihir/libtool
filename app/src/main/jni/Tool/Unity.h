@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 struct UnityEngine_Vector2
 {
     float x;
@@ -45,4 +46,5 @@ struct UnityEngine_Touch
 namespace Unity
 {
     void HookInput();
+    void ScheduleOnMainThread(std::function<void()> callback);
 }

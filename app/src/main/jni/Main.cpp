@@ -51,6 +51,15 @@ bool resetWindow = false;
 bool tracingTabEnabled = true;
 bool dumperTabEnabled = true;
 bool stringsTabEnabled = true;
+bool scriptingTabEnabled = true;
+bool aiMcpTabEnabled = true;
+bool menuVisible = false;
+int selectedLanguage = 0;
+int selectedFps = 60;
+int overlayMaxFps = 60;
+ImVec4 accentColor = ImVec4(0.25f, 0.70f, 0.63f, 1.0f);
+static char luaSource[16384] = "-- Lua scripts\nprint(\"Hello from Lua\")\n";
+static std::vector<std::string> luaLogs;
 int selectedScale = 3;
 int selectedTheme = 0;
 
@@ -61,6 +70,13 @@ constexpr std::array<const char *, 7> possibleScale = {
 };
 constexpr std::array<float, 7> scaleFactors = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f};
 constexpr std::array<const char *, 4> themeNames = {"Teal", "Dark", "Light", "Classic"};
+constexpr std::array<const char *, 3> languageNames = {"Indonesia", "English", "Tiếng Việt"};
+constexpr std::array<int, 7> fpsOptions = {60, 70, 80, 90, 100, 110, 120};
+
+const char *Translate(const char *english, const char *indonesian, const char *vietnamese)
+{
+    return selectedLanguage == 0 ? indonesian : selectedLanguage == 2 ? vietnamese : english;
+}
 
 ImGuiStyle initialStyle;
 
@@ -76,9 +92,9 @@ void ApplyTheme(int theme)
 
     if (theme != 0)
     {
-        const ImVec4 accent(0.07f, 0.62f, 0.57f, 1.0f);
-        const ImVec4 accentHover(0.09f, 0.73f, 0.66f, 1.0f);
-        const ImVec4 accentActive(0.05f, 0.48f, 0.45f, 1.0f);
+        const ImVec4 accent = accentColor;
+        const ImVec4 accentHover(accentColor.x * 1.15f, accentColor.y * 1.10f, accentColor.z * 1.10f, accentColor.w);
+        const ImVec4 accentActive(accentColor.x * 0.78f, accentColor.y * 0.78f, accentColor.z * 0.78f, accentColor.w);
         style.Colors[ImGuiCol_CheckMark] = accent;
         style.Colors[ImGuiCol_SliderGrab] = accent;
         style.Colors[ImGuiCol_SliderGrabActive] = accentHover;
@@ -89,6 +105,14 @@ void ApplyTheme(int theme)
         style.Colors[ImGuiCol_TabHovered] = accentHover;
         style.Colors[ImGuiCol_SeparatorHovered] = accentHover;
         style.Colors[ImGuiCol_SeparatorActive] = accent;
+    }
+    else
+    {
+        style.Colors[ImGuiCol_CheckMark] = accentColor;
+        style.Colors[ImGuiCol_SliderGrab] = accentColor;
+        style.Colors[ImGuiCol_Button] = accentColor;
+        style.Colors[ImGuiCol_Header] = accentColor;
+        style.Colors[ImGuiCol_TabActive] = accentColor;
     }
 }
 
@@ -167,6 +191,20 @@ void draw_thread()
         const ImVec2 maximumWindowSize(displaySize.x * 0.96f, displaySize.y * 0.96f);
         ImGui::SetNextWindowSizeConstraints(minimumWindowSize, maximumWindowSize);
     }
+    if (!menuVisible)
+    {
+        ImGui::SetNextWindowPos(ImVec2(12.0f, displaySize.y * 0.45f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(64.0f, 64.0f), ImGuiCond_Always);
+        if (ImGui::Begin("##FloatingMenuIcon", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground))
+        {
+            if (ImGui::Button("LIB", ImVec2(56.0f, 56.0f)))
+                menuVisible = true;
+        }
+        ImGui::End();
+        return;
+    }
     collapsed = !ImGui::Begin(title, nullptr, (fullScreen ? ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove : 0));
     if (!fullScreen)
     {
@@ -186,33 +224,106 @@ void draw_thread()
 #endif
     Keyboard::Update();
     static bool changeToToolsTab = false;
+    if (ImGui::Button("Hide menu")) menuVisible = false;
+    ImGui::SameLine();
     if (ImGui::BeginTabBar("mainTabber"))
     {
-        if (ImGui::BeginTabItem("Tools", nullptr, changeToToolsTab ? ImGuiTabItemFlags_SetSelected : 0))
+        if (ImGui::BeginTabItem(Translate("Tools", "Alat", "Công cụ"), nullptr,
+                                changeToToolsTab ? ImGuiTabItemFlags_SetSelected : 0))
         {
             changeToToolsTab = false;
             Tool::Draw();
             ImGui::EndTabItem();
         }
 
-        if (tracingTabEnabled && ImGui::BeginTabItem("Tracing"))
+        if (tracingTabEnabled && ImGui::BeginTabItem(Translate("Tracing", "Pelacakan", "Theo dõi")))
         {
             Tool::Tracing(changeToToolsTab);
             ImGui::EndTabItem();
         }
-        if (dumperTabEnabled && ImGui::BeginTabItem("Dumper"))
+        if (dumperTabEnabled && ImGui::BeginTabItem(Translate("Dumper", "Dump", "Trích xuất")))
         {
             Tool::Dumper();
             ImGui::EndTabItem();
         }
-        if (stringsTabEnabled && ImGui::BeginTabItem("Strings"))
+        if (stringsTabEnabled && ImGui::BeginTabItem(Translate("Strings", "Teks", "Chuỗi")))
         {
             Tool::Strings();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Settings"))
+        if (scriptingTabEnabled && ImGui::BeginTabItem("Scripting"))
         {
+            ImGui::TextUnformatted("Lua");
+            if (ImGui::Button("Paste from clipboard"))
+            {
+                const char *clipboard = ImGui::GetClipboardText();
+                if (clipboard)
+                    snprintf(luaSource, sizeof(luaSource), "%s", clipboard);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Clear##Lua"))
+            {
+                luaSource[0] = '\0';
+                luaLogs.clear();
+            }
+            ImGui::InputTextMultiline("##LuaSource", luaSource, sizeof(luaSource),
+                                      ImVec2(-1.0f, ImGui::GetContentRegionAvail().y * 0.55f));
+            if (ImGui::Button("Run Lua"))
+                luaLogs.emplace_back("Lua runtime is not bundled; script was not executed.");
+            ImGui::Separator();
+            ImGui::TextUnformatted("Logs");
+            ImGui::SameLine();
+            if (ImGui::Button("Clear logs"))
+                luaLogs.clear();
+            ImGui::BeginChild("LuaLogs", ImVec2(0, 0), true);
+            for (const auto &line : luaLogs)
+                ImGui::TextWrapped("%s", line.c_str());
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        if (aiMcpTabEnabled && ImGui::BeginTabItem("AI/MCP"))
+            ImGui::EndTabItem();
+        if (ImGui::BeginTabItem(Translate("Settings", "Pengaturan", "Cài đặt")))
+        {
+            ImGui::BeginChild("SettingsScroll", ImVec2(0, 0), false,
+                              ImGuiWindowFlags_HorizontalScrollbar);
             ImGui::TextColored(ImVec4(0.25f, 0.83f, 0.75f, 1.0f), "BAYOOMODS BY CODEX");
+            auto languagePreview = languageNames[std::clamp(selectedLanguage, 0, 2)];
+            if (ImGui::BeginCombo(Translate("Language", "Bahasa", "Ngôn ngữ"), languagePreview))
+            {
+                for (int i = 0; i < static_cast<int>(languageNames.size()); ++i)
+                    if (ImGui::Selectable(languageNames[i], selectedLanguage == i))
+                    {
+                        selectedLanguage = i;
+                        ConfigSet("selectedLanguage", selectedLanguage);
+                    }
+                ImGui::EndCombo();
+            }
+            char fpsLabel[32];
+            snprintf(fpsLabel, sizeof(fpsLabel), "%d FPS", selectedFps);
+            if (ImGui::BeginCombo(Translate("Max FPS", "FPS Maksimum", "FPS tối đa"), fpsLabel))
+            {
+                for (const int fps : fpsOptions)
+                    if (ImGui::Selectable((std::to_string(fps) + " FPS").c_str(), selectedFps == fps))
+                    {
+                        selectedFps = fps;
+                        overlayMaxFps = fps;
+                        ConfigSet("selectedFps", selectedFps);
+                        auto app = Il2cpp::FindClass("UnityEngine.Application");
+                        auto setter = app ? app->getMethod("set_targetFrameRate", 1) : nullptr;
+                        if (setter) setter->invoke_static<void>(selectedFps);
+                    }
+                ImGui::EndCombo();
+            }
+            if (ImGui::ColorEdit4("Accent color", &accentColor.x, ImGuiColorEditFlags_NoInputs))
+            {
+                ApplyTheme(selectedTheme);
+                initialStyle = ImGui::GetStyle();
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit())
+            {
+                for (int i = 0; i < 4; ++i) ConfigSet(("accent" + std::to_string(i)).c_str(), (&accentColor.x)[i]);
+            }
             auto themePreview = themeNames[std::clamp(selectedTheme, 0, static_cast<int>(themeNames.size()) - 1)];
             if (ImGui::BeginCombo("Theme", themePreview))
             {
@@ -257,7 +368,7 @@ void draw_thread()
             }
             ImGui::Checkbox("Enable if keyboard input is not being received", &Keyboard::check);
             ImGui::Separator();
-            ImGui::Text("Tabs");
+            ImGui::TextUnformatted(Translate("Tabs", "Tab", "Các tab"));
             if (ImGui::Checkbox("Tracing", &tracingTabEnabled))
             {
                 ConfigSet("tracingTabEnabled", tracingTabEnabled);
@@ -269,6 +380,12 @@ void draw_thread()
             if (ImGui::Checkbox("Strings", &stringsTabEnabled))
             {
                 ConfigSet("stringsTabEnabled", stringsTabEnabled);
+            }
+            if (ImGui::Checkbox("Scripting", &scriptingTabEnabled)) ConfigSet("scriptingTabEnabled", scriptingTabEnabled);
+            if (ImGui::Checkbox("AI/MCP", &aiMcpTabEnabled)) ConfigSet("aiMcpTabEnabled", aiMcpTabEnabled);
+            if (ImGui::Checkbox("Split Layout", &ClassesTab::splitLayout))
+            {
+                Tool::ConfigSave();
             }
 #ifdef __DEBUG__
             if (ImGui::Checkbox("Show Demo Window", &showDemoWindow))
@@ -314,7 +431,9 @@ void draw_thread()
                 openBrandUrl("https://www.youtube.com/@BayooMods");
             if (ImGui::Button("BAYOOMODS Group", ImVec2(-1, 0)))
                 openBrandUrl("https://t.me/+69SZPgwFMKAyNTM1");
+            if (ImGui::Button("Floating icon", ImVec2(-1, 0))) menuVisible = false;
             ImGui::Separator();
+            ImGui::EndChild();
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -428,6 +547,18 @@ void on_init()
     }
     ApplyTheme(selectedTheme);
     initialStyle = ImGui::GetStyle();
+    selectedLanguage = std::clamp(ConfigGet<int>("selectedLanguage", 0), 0, 2);
+    selectedFps = ConfigGet<int>("selectedFps", 60);
+    if (std::find(fpsOptions.begin(), fpsOptions.end(), selectedFps) == fpsOptions.end())
+        selectedFps = 60;
+    overlayMaxFps = selectedFps;
+    accentColor = ImVec4(ConfigGet<float>("accent0", 0.25f), ConfigGet<float>("accent1", 0.70f),
+                         ConfigGet<float>("accent2", 0.63f), ConfigGet<float>("accent3", 1.0f));
+    ApplyTheme(selectedTheme);
+    initialStyle = ImGui::GetStyle();
+    auto application = Il2cpp::FindClass("UnityEngine.Application");
+    auto frameRateSetter = application ? application->getMethod("set_targetFrameRate", 1) : nullptr;
+    if (frameRateSetter) frameRateSetter->invoke_static<void>(selectedFps);
     selectedScale = ConfigGet<int>("selectedScale", selectedScale);
     if (selectedScale < 0 || selectedScale >= scaleFactors.size())
     {
@@ -438,6 +569,8 @@ void on_init()
     tracingTabEnabled = ConfigGet<bool>("tracingTabEnabled", true);
     dumperTabEnabled = ConfigGet<bool>("dumperTabEnabled", true);
     stringsTabEnabled = ConfigGet<bool>("stringsTabEnabled", true);
+    scriptingTabEnabled = ConfigGet<bool>("scriptingTabEnabled", true);
+    aiMcpTabEnabled = ConfigGet<bool>("aiMcpTabEnabled", true);
 
     LOGD("HOOKING...");
 

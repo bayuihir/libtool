@@ -30,10 +30,10 @@ public:
 
 	CircularBuffer(const CircularBuffer& other)
 		:_buff{std::unique_ptr<T[]>(new value_type[other._max_size])},
-		 _max_size{other._max_size},
-		 _size{other._size},
 		 _head{other._head},
-		 _tail{other._tail}{
+		 _tail{other._tail},
+		 _size{other._size},
+		 _max_size{other._max_size}{
 			 std::copy(other.data(), other.data() + _max_size, _buff.get());
 		 }
 

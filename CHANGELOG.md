@@ -1,3 +1,11 @@
+1.2
+- Add a floating menu button that can hide and restore the main menu
+- Add English, Indonesian, and Vietnamese language options
+- Add FPS limit and accent color settings
+- Improve method patching with boolean values, redirect support, and safer restore controls
+- Add a split class list and details layout
+- Add automatic inspector refresh and a table-based inspector view
+
 1.1
 - Combine Tracer and Tracing into one tab
 - Add Settings checkboxes to show or hide Tracing, Dumper, and Strings tabs

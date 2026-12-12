@@ -13,6 +13,9 @@
 #include <GLES3/gl3.h>
 #include <jni.h>
 #include <unistd.h>
+#include <chrono>
+#include <thread>
+#include <algorithm>
 #include "EGL/egl.h"
 
 using swapbuffers_orig = EGLBoolean (*)(EGLDisplay dpy, EGLSurface surf);
@@ -23,6 +26,7 @@ void (*menuAddress)();
 void (*onInitAddr)();
 
 bool isInitialized = false;
+extern int overlayMaxFps;
 int glWidth = 0;
 int glHeight = 0;
 
@@ -296,6 +300,12 @@ void internalDrawMenu(int width, int height)
 {
     if (!isInitialized)
         return;
+
+    static auto nextFrame = std::chrono::steady_clock::now();
+    const auto interval = std::chrono::microseconds(1000000 / std::max(1, overlayMaxFps));
+    if (nextFrame > std::chrono::steady_clock::now())
+        std::this_thread::sleep_until(nextFrame);
+    nextFrame = std::chrono::steady_clock::now() + interval;
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplAndroid_NewFrame(width, height);

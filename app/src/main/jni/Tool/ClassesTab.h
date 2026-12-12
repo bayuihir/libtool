@@ -37,6 +37,8 @@ struct ClassesTab
     bool filterByField = false;
     bool showAllClasses = false;
     bool includeAllImages = false;
+    static bool splitLayout;
+    Il2CppClass *selectedClass = nullptr;
 
     std::map<Il2CppObject *, bool> tabMap{};
 
